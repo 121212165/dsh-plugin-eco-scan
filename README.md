@@ -148,7 +148,7 @@ alerts/alerts.yml       告警规则
 
 ## 映射（repo ↔ npm）
 
-优先级：人工 YAML → registry repository URL（零猜测）→ awesome 列表 → 名称启发式。结果带来源与置信度；`eco-core mapping --unmatched` 列出没映射上的仓库，`/eco-health` 也报数量。
+优先级：人工 YAML → registry repository URL（零猜测）→ awesome 列表 → 名称启发式。已有权威归属的 npm 包不会再被名称启发式挂到相似仓库。结果带来源与置信度；`eco-core mapping --unmatched` 列出没映射上的仓库，`/eco-health` 也报数量。
 
 ## 分类
 
