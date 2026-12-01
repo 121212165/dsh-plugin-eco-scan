@@ -117,6 +117,23 @@ test('authoritative sources win and heuristics only fill uncovered repos', () =>
   assert.deepEqual(result.ambiguous, []);
 });
 
+test('heuristics cannot steal an npm package with an authoritative repository', () => {
+  const npmPackage = pkg('@francescoli/dsh-quota', 'https://github.com/Francesco502/dsh-quota');
+  const result = buildMappings({
+    repoIds: ['Francesco502/dsh-quota', '121212165/dsh-plugin-quota', '121212165/dsh-plugin-relay-quota'],
+    packages: [npmPackage],
+  });
+
+  assert.deepEqual(result.mapping, [
+    { repoId: 'francesco502/dsh-quota', npmName: '@francescoli/dsh-quota', confidence: 1, source: 'registry' },
+  ]);
+  assert.deepEqual(result.unmatched, ['121212165/dsh-plugin-quota', '121212165/dsh-plugin-relay-quota']);
+
+  const ownerNotIndexed = buildMappings({ repoIds: ['121212165/dsh-plugin-quota'], packages: [npmPackage] });
+  assert.deepEqual(ownerNotIndexed.mapping, []);
+  assert.deepEqual(ownerNotIndexed.unmatched, ['121212165/dsh-plugin-quota']);
+});
+
 test('tied heuristics are reported as ambiguous and resolved deterministically', () => {
   const result = buildMappings({
     repoIds: ['alice/web-tool'],

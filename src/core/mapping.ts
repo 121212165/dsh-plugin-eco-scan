@@ -162,9 +162,12 @@ export function buildMappings(input: {
 }): MappingResult {
   const repos = new Set(input.repoIds.map(normalizeRepoId));
   const floor = input.heuristicFloor ?? 0.3;
-  const authoritative = [...(input.manual ?? []), ...(input.awesome ?? []), ...registryMappings(input.packages)].filter((pair) =>
-    repos.has(pair.repoId),
-  );
+  const authoritativeAll = [...(input.manual ?? []), ...(input.awesome ?? []), ...registryMappings(input.packages)];
+  const authoritative = authoritativeAll.filter((pair) => repos.has(pair.repoId));
+  // A package whose repository is claimed by an authoritative source must not
+  // be reassigned to a similarly named repo by the heuristic pass. Reserve it
+  // even when its owner is outside this scan's corpus.
+  const reservedPackageNames = new Set(authoritativeAll.map((pair) => pair.npmName));
 
   const byRepo = new Map<string, MappingRow[]>();
   const push = (pair: MappingPair): void => {
@@ -181,6 +184,7 @@ export function buildMappings(input: {
   for (const repoId of repos) {
     if (byRepo.has(repoId)) continue;
     const scored = packageNames
+      .filter((name) => !reservedPackageNames.has(name))
       .map((name) => ({ name, confidence: heuristicConfidence(repoId, name) }))
       .filter((candidate) => candidate.confidence >= floor)
       .sort((a, b) => b.confidence - a.confidence || a.name.localeCompare(b.name));
