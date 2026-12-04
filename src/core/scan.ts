@@ -89,7 +89,10 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
   const pending = options.resume ? latestOpenScan(db, date) : null;
   const scanId = pending ? pending.id : startScan(db, date, now.toISOString());
   const done = new Set<string>(Array.isArray(pending?.checkpoint.done) ? (pending.checkpoint.done as string[]) : []);
-  const errors: string[] = [];
+  const persistedErrors = pending
+    ? (db.raw.prepare('SELECT message FROM scan_errors WHERE scan_id = ? ORDER BY id').all(scanId) as { message: string }[])
+    : [];
+  const errors = persistedErrors.map((row) => row.message);
   const markDone = (stage: Stage): void => {
     done.add(stage);
     updateScan(db, scanId, { stage, checkpoint: { done: [...done], date } });
