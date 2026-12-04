@@ -9,6 +9,7 @@ import {
   getReleaseCache,
   getRepo,
   npmStat,
+  recordScanError,
   segmentsForRepo,
   snapshotDates,
   snapshotsForDate,
@@ -175,6 +176,28 @@ test('resume skips completed stages and still writes the snapshot', async () => 
   assert.equal(report.repos, 1);
   assert.equal(snapshotsForDate(db, '2026-10-29').length, 1);
   assert.equal(snapshotsForDate(db, '2026-10-29')[0]?.repoId, 'alice/resumed');
+});
+
+test('resume preserves persisted stage errors in its final status and report', async () => {
+  const { db } = tempDb();
+  const dataDir = join(work, `scan-resume-errors-${Math.random().toString(36).slice(2)}`);
+  const scanId = startScan(db, '2026-10-29', NOW.toISOString());
+  updateScan(db, scanId, { stage: 'npm', checkpoint: { done: ['corpus', 'details', 'npm'], date: '2026-10-29' } });
+  recordScanError(db, scanId, 'npm', 'npm: HTTP 429 for downloads API');
+  seedRepo(db, 'alice/resumed-with-errors', { stars: 5 });
+
+  const report = await runScan(db, {
+    dataDir,
+    resume: true,
+    skipReleases: true,
+    now: NOW,
+    http: client(scriptedFetch(() => response('should not be called', { status: 500 })).fetch),
+  });
+
+  assert.equal(report.resumed, true);
+  assert.equal(report.status, 'partial');
+  assert.ok(report.errors.includes('npm: HTTP 429 for downloads API'));
+  assert.equal(snapshotsForDate(db, '2026-10-29').length, 1);
 });
 
 test('a dead corpus without a token fails cleanly instead of writing an empty snapshot', async () => {
