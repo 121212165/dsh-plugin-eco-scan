@@ -111,6 +111,7 @@ test('a full scan collects GitHub, npm and releases into a consistent snapshot',
   });
 
   assert.equal(report.status, 'ok', report.errors.join(' | '));
+  assert.equal(report.mode, 'full');
   assert.deepEqual(report.errors, []);
   assert.equal(report.repos, 1);
   assert.equal(report.npmPackages, 1);

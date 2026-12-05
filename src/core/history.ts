@@ -2,7 +2,7 @@
  * dates rather than the repo count: sparklines only need the top-N repos, and
  * the heatmap aggregates per segment per date in SQL. */
 import type { EcoDb } from './db.ts';
-import { snapshotDates } from './storage.ts';
+import { materializedSnapshotDate, snapshotDates } from './storage.ts';
 
 export interface RepoPoint {
   date: string;
@@ -35,10 +35,36 @@ export function repoSeries(db: EcoDb, repoIds: readonly string[], dates: readonl
        ORDER BY scan_date`,
     )
     .all(...repoIds, ...dates) as unknown as { repo_id: string; scan_date: string; stars: number; npm_weekly: number | null }[];
+  const seen = new Set<string>();
   for (const row of rows) {
     const list = series.get(row.repo_id) ?? [];
     list.push({ date: row.scan_date, stars: row.stars, weekly: row.npm_weekly });
     series.set(row.repo_id, list);
+    seen.add(`${row.repo_id}\u0000${row.scan_date}`);
+  }
+
+  // The materialised day may have written only changed repos to `snapshots`;
+  // latest_snapshots carries the full population, so fill the missing points.
+  const materialized = materializedSnapshotDate(db);
+  if (materialized && dates.includes(materialized)) {
+    const latest = db.raw
+      .prepare(
+        `SELECT repo_id, scan_date, stars, npm_weekly FROM latest_snapshots
+         WHERE scan_date = ? AND repo_id IN (${repoIds.map(() => '?').join(',')})`,
+      )
+      .all(materialized, ...repoIds) as unknown as {
+      repo_id: string;
+      scan_date: string;
+      stars: number;
+      npm_weekly: number | null;
+    }[];
+    for (const row of latest) {
+      if (seen.has(`${row.repo_id}\u0000${row.scan_date}`)) continue;
+      const list = series.get(row.repo_id) ?? [];
+      list.push({ date: row.scan_date, stars: row.stars, weekly: row.npm_weekly });
+      series.set(row.repo_id, list);
+    }
+    for (const list of series.values()) list.sort((a, b) => a.date.localeCompare(b.date));
   }
   return series;
 }
@@ -50,16 +76,45 @@ export function segmentHeatmap(db: EcoDb, options: { limit?: number; dates?: num
   const dates = lastSnapshotDates(db, options.dates ?? 12);
   const empty: SegmentHeatmap = { dates, segments: [], values: new Map(), totals: new Map() };
   if (!dates.length) return empty;
-  const rows = db.raw
-    .prepare(
-      `SELECT s.scan_date AS date, COALESCE(ss.segment, s.segment) AS segment_label,
-              SUM(s.npm_weekly) AS weekly
-       FROM snapshots s
-       LEFT JOIN snapshot_segments ss ON ss.repo_id = s.repo_id AND ss.scan_date = s.scan_date
-       WHERE s.scan_date IN (${dates.map(() => '?').join(',')})
-       GROUP BY s.scan_date, segment_label`,
-    )
-    .all(...dates) as unknown as { date: string; segment_label: string; weekly: number | null }[];
+  type HeatRow = { date: string; segment_label: string; weekly: number | null };
+  const rows: HeatRow[] = [];
+  const legacy = (queryDates: readonly string[]): HeatRow[] =>
+    queryDates.length
+      ? (db.raw
+          .prepare(
+            `SELECT s.scan_date AS date, COALESCE(ss.segment, s.segment) AS segment_label,
+                    SUM(s.npm_weekly) AS weekly
+             FROM snapshots s
+             LEFT JOIN snapshot_segments ss ON ss.repo_id = s.repo_id AND ss.scan_date = s.scan_date
+             WHERE s.scan_date IN (${queryDates.map(() => '?').join(',')})
+             GROUP BY s.scan_date, segment_label`,
+          )
+          .all(...queryDates) as unknown as HeatRow[])
+      : [];
+
+  // The materialised day reads latest_snapshots and the current labels, which
+  // avoids the large snapshot_segments join for the newest column.
+  const materialized = materializedSnapshotDate(db);
+  if (materialized !== null && dates.includes(materialized)) {
+    const materializedDate = materialized;
+    rows.push(...legacy(dates.filter((date) => date !== materializedDate)));
+    const latestRows = db.raw
+      .prepare(
+        `SELECT COALESCE(rs.segment, ls.segment) AS segment_label, SUM(ls.npm_weekly) AS weekly
+         FROM latest_snapshots ls
+         LEFT JOIN repo_segments rs ON rs.repo_id = ls.repo_id
+         WHERE ls.scan_date = ?
+         GROUP BY segment_label`,
+      )
+      .all(materializedDate) as unknown as { segment_label: string; weekly: number | null }[];
+    if (latestRows.length) {
+      for (const row of latestRows) rows.push({ date: materializedDate, ...row });
+    } else {
+      rows.push(...legacy([materializedDate]));
+    }
+  } else {
+    rows.push(...legacy(dates));
+  }
 
   const bySegment = new Map<string, Map<string, number | null>>();
   for (const row of rows) {

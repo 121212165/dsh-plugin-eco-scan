@@ -21,6 +21,9 @@ export interface NpmSearchOptions {
   pageSize?: number;
   maxPages?: number;
   maxPackages?: number;
+  /** Optional search-page cache. The collector does no TTL: the caller owns
+   * expiry and can drop entries whenever it likes. */
+  cache?: { get(key: string): string | null; put(key: string, body: string): void };
   log?: (message: string) => void;
 }
 
@@ -41,26 +44,46 @@ export async function searchPackages(http: HttpClient, options: NpmSearchOptions
   for (const text of keywords) {
     for (let page = 0; page < maxPages; page++) {
       const from = page * pageSize;
-      const url = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(text)}&size=${pageSize}&from=${from}`;
-      try {
-        const { data } = await http.json<{ objects?: unknown[] }>(url);
-        const objects = data?.objects ?? [];
-        for (const object of objects) {
-          const info = parseSearchObject(object);
-          if (info) byName.set(info.name, info);
+      const key = `npm-search:${text}:${from}:${pageSize}`;
+      let objects = readCachedObjects(options.cache?.get(key) ?? null);
+      if (objects === null) {
+        const url = `https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(text)}&size=${pageSize}&from=${from}`;
+        try {
+          const { data } = await http.json<{ objects?: unknown[] }>(url);
+          objects = data?.objects ?? [];
+          options.cache?.put(key, JSON.stringify(data));
+        } catch (error) {
+          const message = `${text} page ${page + 1}: ${error instanceof Error ? error.message : String(error)}`;
+          errors.push(message);
+          options.log?.(`npm.search ${message}`);
+          break;
         }
-        options.log?.(`npm.search ${text} page=${page + 1} total=${byName.size}`);
-        if (objects.length < pageSize) break;
-      } catch (error) {
-        const message = `${text} page ${page + 1}: ${error instanceof Error ? error.message : String(error)}`;
-        errors.push(message);
-        options.log?.(`npm.search ${message}`);
-        break;
       }
+      for (const object of objects) {
+        const info = parseSearchObject(object);
+        if (info) byName.set(info.name, info);
+      }
+      options.log?.(`npm.search ${text} page=${page + 1} total=${byName.size}`);
+      if (objects.length < pageSize) break;
       if (byName.size >= maxPackages) break;
     }
   }
   return { packages: [...byName.values()].slice(0, maxPackages), errors };
+}
+
+/** Parse a cached search page body. A non-null return means the cache entry is
+ * usable and the HTTP call can be skipped; null means it is missing or
+ * unparseable, so the caller falls through to the network. */
+function readCachedObjects(body: string | null): unknown[] | null {
+  if (body === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed)) return null;
+  return Array.isArray(parsed.objects) ? parsed.objects : [];
 }
 
 function parseSearchObject(value: unknown): NpmPackageInfo | null {

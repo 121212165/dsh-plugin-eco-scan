@@ -52,6 +52,22 @@ export interface SnapshotRow extends SnapshotWrite {
   createdAt: string;
 }
 
+/** Per-package download window written at snapshot time, so a later scan can
+ * compare the same package instead of a repo-wide sum of shifting mappings. */
+export interface SnapshotNpmWrite {
+  scanDate: string;
+  repoId: string;
+  npmName: string;
+  rangeStart: string;
+  rangeEnd: string;
+  weekly: number | null;
+  prev: number | null;
+  mappingSource: MappingRow['source'];
+  mappingVersion: string;
+}
+
+export interface SnapshotNpmRow extends SnapshotNpmWrite {}
+
 export interface SegmentLabel {
   segment: string;
   confidence: number;
@@ -136,4 +152,10 @@ export interface TopRow {
   releaseDownloads: number | null;
   stars: number;
   description: string;
+  /** True when the mapped package identity did not change between snapshots. */
+  packageStable?: boolean;
+  /** Mapping source behind the npm figure, when known. */
+  mappingSource?: string | null;
+  /** True when extreme values were clipped before scoring. */
+  winsorized?: boolean;
 }

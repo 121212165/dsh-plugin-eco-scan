@@ -21,6 +21,7 @@ export interface Config {
     schedule: string;
     scheduleAlerts: boolean;
     scheduleOnStart: boolean;
+    incremental: boolean;
 }
 export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     enabled: Schema<boolean, boolean, "defined">;
@@ -37,6 +38,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     schedule: Schema<string, string, "defined">;
     scheduleAlerts: Schema<boolean, boolean, "defined">;
     scheduleOnStart: Schema<boolean, boolean, "defined">;
+    incremental: Schema<boolean, boolean, "defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
     enabled: Schema<boolean, boolean, "defined">;
     dataDir: Schema<string, string, "plain">;
@@ -52,6 +54,7 @@ export declare const Config: Schema<Schemastery.ObjectS<NoInfer<{
     schedule: Schema<string, string, "defined">;
     scheduleAlerts: Schema<boolean, boolean, "defined">;
     scheduleOnStart: Schema<boolean, boolean, "defined">;
+    incremental: Schema<boolean, boolean, "defined">;
 }>>, "plain">;
 export declare function apply(ctx: Context, configInput: Config): void;
 //# sourceMappingURL=plugin.d.ts.map

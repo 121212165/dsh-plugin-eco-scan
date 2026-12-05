@@ -98,7 +98,10 @@ npx eco-core calibrate                        # 或 dsh 命令 /eco-calibrate
 ### CLI（不需要 dsh）
 
 ```sh
-npx eco-core scan [--resume] [--skip-releases] [--max-repos N] [--release-budget N]
+npx eco-core scan [--mode full|incremental] [--since 1d] [--resume] [--skip-releases] [--max-repos N] [--release-budget N]
+npx eco-core discover [--since 1d]             # 只做增量发现（created/pushed 水位）
+npx eco-core job run daily|weekly|monthly|releases
+npx eco-core maintenance [--keep-days N] [--vacuum]
 npx eco-core diff [--from D] [--to D]
 npx eco-core top [--segment S] [--limit N] [--date D]
 npx eco-core export --format md|json|jsonl|csv|html [--date D] [--out]
@@ -110,6 +113,8 @@ npx eco-core mapping --unmatched
 npx eco-core migrate [--from <v1-dir>] [--force]
 npx eco-core sql "SELECT ..." [--limit N]
 ```
+
+`--mode incremental` 只刷新 `pushed_at/created_at >= --since` 的仓库，并顺带发现新仓库；`--mode full` 仍是全量扫描。`job run daily` = incremental（1d），`weekly` = discover（7d）+ incremental（7d），`monthly` = full，`releases` = mapped 仓库补 release 下载。
 
 全局参数：`--data-dir <dir>`、`--json`。数据目录默认 `~/.dsh/eco-scan`，布局：
 
@@ -123,9 +128,16 @@ alerts/alerts.yml       告警规则
 
 ## 数据模型
 
-`repos` · `snapshots`（每仓库每日一行）· `npm_packages` · `repo_npm_map` · `repo_segments`（多标签）· `snapshot_segments` · `segment_overrides` · `scans` · `scan_errors` · `release_cache` · `etag_cache` · `alert_events` · `meta` · `schema_migrations`。
+`repos` · `snapshots`（v4 起为**变更事件表**）· `latest_snapshots`（每仓当前状态）· `snapshot_npm`（包级两周窗口）· `npm_packages` · `repo_npm_map` · `repo_segments`（多标签）· `snapshot_segments` · `segment_overrides` · `mapping_unmatched` / `mapping_ambiguous` · `snapshot_monthly` · `scans` · `scan_stages` · `scan_errors` · `scan_lock` · `release_cache` · `etag_cache` · `alert_events` · `meta` · `schema_migrations`。
 
-`snapshots` 存 `stars / npm_weekly / release_downloads / segment / segment_confidence`；本周与上周下载同时落库，所以增长不需要第二次扫描。查询走索引，`eco_query` 只允许 SELECT/WITH/EXPLAIN，未知表直接拒绝。
+`snapshots` 存 `stars / npm_weekly / release_downloads / segment / segment_confidence`；v4 起只有值变化才写当天行，历史日期按 as-of 读取，最新合格日直接读 `latest_snapshots`。`snapshot_npm` 按 `(scan_date, repo_id, npm_name)` 保存包级 `weekly / prev / mapping_source / mapping_version`，跨期增长只允许同一 npm 包对比。本周与上周下载同时落库，所以增长不需要第二次扫描。查询走索引，`eco_query` 只允许 SELECT/WITH/EXPLAIN，未知表直接拒绝。
+
+## 数据质量与维护
+
+- `top` 榜剔除 archived；release 下载在 adoption 分项按 p99 winsorize（仅评分，展示值不变）。
+- `mapping --unmatched` 读 `mapping_unmatched` 表，不再解析 meta JSON。
+- `maintenance --keep-days N --vacuum`：保留最近 N 个快照日，先写 `snapshot_monthly` 月汇总，再删旧 `snapshots/snapshot_segments`，最后 checkpoint + VACUUM。
+- npm search 页命中 `etag_cache`（`npm-search:` 前缀，TTL 24h）；增量扫描的下载数据默认 7 天 TTL。
 
 ## 评分口径
 
@@ -166,7 +178,7 @@ alerts/alerts.yml       告警规则
 
 ## 定时扫描
 
-`schedule` 配置内置调度器（UTC 口径）：`off`（默认）/ `every 6h` / `every 30m` / `daily 03:30`。到点依次执行 扫描 → 告警（同日去重）→ webhook → 重画面板；上一轮没跑完不会叠加下一轮；失败只记录不终止排程；dsh 卸载插件时通过 `ctx.effect` 停表。`scheduleOnStart: true`（默认）时，启动发现今天还没有快照就立即补扫一次。不想要内置调度就把 `schedule` 留在 `off`，用系统 cron 调 `eco-core scan`。
+`schedule` 配置内置调度器（UTC 口径）：`off`（默认）/ `every 6h` / `every 30m` / `daily 03:30`。到点依次执行 扫描 → 告警（同日去重）→ webhook → 重画面板；已有语料时默认走增量模式（`incremental: true`，只刷新 24h 内有 push/create 的仓库），首次或关闭该开关时走全量。上一轮没跑完不会叠加下一轮（轮次前检查 `scan_lock` 与当日已完成的扫描）；失败只记录不终止排程；dsh 卸载插件时通过 `ctx.effect` 停表。`scheduleOnStart: true`（默认）时，启动发现今天还没有合格快照就立即补扫一次。不想要内置调度就把 `schedule` 留在 `off`，用系统 cron 调 `eco-core job run daily`。
 
 ### 连续快照实操（issue #11）
 
@@ -181,7 +193,10 @@ scheduleOnStart: true
 
 ```sh
 # 方案 B：系统 cron（Linux / macOS）——每天 03:30 UTC
-30 3 * * * cd /path/to/dsh-plugin-eco-scan && npx eco-core scan >> /var/log/eco-scan.log 2>&1
+30 3 * * * cd /path/to/dsh-plugin-eco-scan && npx eco-core job run daily >> /var/log/eco-scan.log 2>&1
+# 每周一补一次 7 天发现；每月 1 日全量重建
+30 4 * * 1 cd /path/to/dsh-plugin-eco-scan && npx eco-core job run weekly >> /var/log/eco-scan.log 2>&1
+30 5 1 * * cd /path/to/dsh-plugin-eco-scan && npx eco-core job run monthly >> /var/log/eco-scan.log 2>&1
 ```
 
 ```powershell
@@ -204,9 +219,10 @@ node scripts/check-snapshot-readiness.mjs --min-overlap 3
 
 `/eco-calibrate` 回答一个可证伪的问题：**T0 时刻的排名，能否预测 T0→T1 的真实变化？**
 
-- 对每个两期都有周下载、且 T0 有上周值的仓库计算实际平滑增长 `(w1 − w0)/(w0 + 20)`，与 T0 的 velocity、综合分分别做 **Spearman 秩相关**（并列取平均秩），再和基线「T0 周下载最大的赢」比 **Top-K 命中**。
-- 严格 point-in-time：基线只读 T0/T1 快照里的观测值，**绝不**用今天的 `npm_packages` 行补历史——补了会伪造大量「零变化」配对（这条污染在上线前被测试钉死）。
-- 数据不够就明说：不足 3 个双边可测仓库时直接报原因，不输出假相关。校准需要**连续两天的快照**；v1 的历史（09-29/09-30/10-02/10-17）日期稀疏，只有 09-30→10-17 一个窗口凑够 6 对，且被单个异常仓库主导（velocity 第 1 名实际 −99.9%，秩相关 −1）——这是真实测得的「暂不能下结论」，不是缺陷；连扫两天后 `/eco-calibrate` 才有统计意义。
+- 优先按 **同一个 npm 包**跨期配对（`snapshot_npm` 的 `weekly(T1) vs weekly(T0)`），包在 T0/T1 不一致时标记 `packageStable=false`，不再把换包误算成增长；只有 `snapshot_npm` 缺失的旧库才回退到仓库级快照配对。
+- 对每个双边可测仓库计算实际平滑增长 `(w1 − w0)/(w0 + 20)`，与 T0 的 velocity、综合分分别做 **Spearman 秩相关**（并列取平均秩），再和基线「T0 周下载最大的赢」比 **Top-K 命中**；可识别时同时给出 300 次 bootstrap 的 95% CI。
+- 严格 point-in-time：基线只读 T0/T1 快照/包级窗口里的观测值，**绝不**用今天的 `npm_packages` 行补历史——补了会伪造大量「零变化」配对（这条污染在上线前被测试钉死）。
+- 默认 fail-closed：`n_eff < 30`、窗口数 `< 2`、覆盖 `< 20%` 任一不满足即输出 `not_identifiable`，Spearman/Top-K/CI 全部置空并给出原因，不输出假相关。历史 v1 数据稀疏，通常需要连续两期以上增量扫描后才可识别。
 
 ## 配置
 

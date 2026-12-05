@@ -24,6 +24,9 @@ export interface ScoreInput {
   ci: boolean | null;
   testsCount: number | null;
   issueCloseHours: number | null;
+  archived?: boolean;
+  packageStable?: boolean;
+  mappingSource?: string | null;
 }
 
 export interface ScoreResult extends TopRow {
@@ -35,6 +38,23 @@ export interface ScoreResult extends TopRow {
   };
   growthRate: number | null;
   smoothedGrowth: number | null;
+  packageStable?: boolean;
+  mappingSource?: string | null;
+  winsorized?: boolean;
+}
+
+/** Linear-interpolated percentile: p is a fraction in [0, 1], the result sits
+ * between order statistics (position = p × (n − 1)). Null for an empty input. */
+export function percentile(values: readonly number[], p: number): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const position = clamp(p, 0, 1) * (sorted.length - 1);
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  const low = sorted[lower];
+  const high = sorted[upper];
+  if (low === undefined || high === undefined) return null;
+  return lower === upper ? low : low + (high - low) * (position - lower);
 }
 
 export function ageBucket(createdAt: string, now = new Date()): 'new' | 'young' | 'established' {
@@ -78,10 +98,24 @@ export function maintenanceScore(pushedAt: string, now = new Date()): number {
 
 export function scoreRepos(inputs: readonly ScoreInput[], options: { now?: Date } = {}): ScoreResult[] {
   const now = options.now ?? new Date();
+  // Adoption mixes lifetime release downloads with weekly npm volume; a single
+  // runaway release count would dominate the log scale, so cap that component
+  // at the 99th percentile across the cohort while still reporting the real value.
+  const releaseCap = percentile(
+    inputs
+      .map((input) => input.releaseDownloads)
+      .filter((value): value is number => value !== null),
+    0.99,
+  );
   const rows: ScoreResult[] = inputs.map((input) => {
     const growthRate = smoothedGrowth(input.weekly, input.prev);
     const velocity = velocityScore(growthRate);
-    const adoption = adoptionScore(input.weekly, input.releaseDownloads);
+    const cappedRelease =
+      releaseCap !== null && input.releaseDownloads !== null && input.releaseDownloads > releaseCap
+        ? releaseCap
+        : input.releaseDownloads;
+    const adoption = adoptionScore(input.weekly, cappedRelease);
+    const winsorized = cappedRelease !== input.releaseDownloads;
     const quality = qualityScore(input.ci, input.testsCount, input.issueCloseHours);
     const maintenance = maintenanceScore(input.pushedAt, now);
     const composite = WEIGHTS.velocity * velocity + WEIGHTS.adoption * adoption + WEIGHTS.quality * quality + WEIGHTS.maintenance * maintenance;
@@ -103,6 +137,9 @@ export function scoreRepos(inputs: readonly ScoreInput[], options: { now?: Date 
       rank: 0,
       insufficient,
       outlier: false,
+      ...(input.packageStable !== undefined ? { packageStable: input.packageStable } : {}),
+      ...(input.mappingSource !== undefined ? { mappingSource: input.mappingSource } : {}),
+      ...(winsorized ? { winsorized: true } : {}),
       components: { velocity, adoption, quality, maintenance },
       growthRate,
       smoothedGrowth: growthRate,

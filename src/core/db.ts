@@ -193,6 +193,66 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 4,
+    name: 'v4-incremental-package-snapshot',
+    sql: `
+      CREATE TABLE IF NOT EXISTS latest_snapshots (
+        repo_id TEXT PRIMARY KEY REFERENCES repos(id) ON DELETE CASCADE,
+        scan_date TEXT NOT NULL,
+        stars INTEGER NOT NULL,
+        npm_weekly INTEGER,
+        release_downloads INTEGER,
+        segment TEXT NOT NULL,
+        segment_confidence REAL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_latest_snapshots_date ON latest_snapshots(scan_date);
+
+      CREATE TABLE IF NOT EXISTS snapshot_npm (
+        scan_date TEXT NOT NULL,
+        repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+        npm_name TEXT NOT NULL,
+        range_start TEXT NOT NULL,
+        range_end TEXT NOT NULL,
+        weekly INTEGER,
+        prev INTEGER,
+        mapping_source TEXT NOT NULL CHECK (mapping_source IN ('manual','awesome','registry','heuristic')),
+        mapping_version TEXT NOT NULL,
+        PRIMARY KEY (scan_date, repo_id, npm_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_snapshot_npm_repo ON snapshot_npm(repo_id, npm_name, scan_date);
+
+      CREATE TABLE IF NOT EXISTS mapping_unmatched (
+        repo_id TEXT PRIMARY KEY,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mapping_ambiguous (
+        repo_id TEXT NOT NULL,
+        candidate TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (repo_id, candidate)
+      );
+      CREATE TABLE IF NOT EXISTS snapshot_monthly (
+        month TEXT NOT NULL,
+        segment TEXT NOT NULL,
+        repos INTEGER NOT NULL,
+        stars INTEGER NOT NULL,
+        weekly_downloads INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (month, segment)
+      );
+      CREATE INDEX IF NOT EXISTS idx_repos_pushed ON repos(pushed_at);
+      CREATE INDEX IF NOT EXISTS idx_repos_node ON repos(node_id) WHERE node_id IS NOT NULL;
+
+      -- One-time backfill so read paths work immediately after upgrading a v3 DB.
+      INSERT OR REPLACE INTO latest_snapshots (repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence, updated_at)
+      SELECT s.repo_id, s.scan_date, s.stars, s.npm_weekly, s.release_downloads, s.segment, s.segment_confidence, s.created_at
+      FROM snapshots s
+      JOIN (SELECT repo_id, MAX(scan_date) AS d FROM snapshots GROUP BY repo_id) x
+        ON x.repo_id = s.repo_id AND x.d = s.scan_date;
+    `,
+  },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

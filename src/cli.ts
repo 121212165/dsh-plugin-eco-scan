@@ -4,13 +4,13 @@
 import { parseArgs } from 'node:util';
 import { ecoPaths, ensureDefaultFiles } from './core/defaults.ts';
 import { openDb } from './core/db.ts';
-import { runScan, runReleases, renderScanReport } from './core/scan.ts';
+import { runScan, runReleases, runDiscover, renderScanReport } from './core/scan.ts';
 import { diffRows, queryReadOnly, topRows, unmatchedRepos } from './core/queries.ts';
 import { buildExport, buildPanel, type ExportFormat } from './core/exporters.ts';
 import { calibrate, renderCalibration } from './core/calibrate.ts';
 import { evaluateAlerts, loadAlertRules, deliverWebhook } from './core/alerts.ts';
 import { migrateV1 } from './core/migrate.ts';
-import { getScanLock, health, healthCheck } from './core/storage.ts';
+import { getScanLock, health, healthCheck, pruneSnapshots } from './core/storage.ts';
 import { readToken } from './core/http.ts';
 import { expandHome } from './core/util.ts';
 
@@ -19,7 +19,10 @@ const FORMATS: ExportFormat[] = ['json', 'jsonl', 'csv', 'md', 'html'];
 function usage(): string {
   return `eco-core — dsh 插件生态情报库
 
-  eco-core scan [--resume] [--skip-releases] [--with-releases] [--max-repos N] [--release-budget N]
+  eco-core scan [--mode full|incremental] [--since 1d] [--resume] [--skip-releases] [--with-releases] [--max-repos N] [--release-budget N]
+  eco-core discover [--since 1d]
+  eco-core job run daily|weekly|monthly|releases
+  eco-core maintenance [--keep-days N] [--vacuum]
   eco-core releases [--scope mapped|all] [--batch N] [--release-budget N] [--release-ttl-hours N]
   eco-core diff [--from YYYY-MM-DD] [--to YYYY-MM-DD]
   eco-core top [--segment S] [--limit N] [--date YYYY-MM-DD]
@@ -79,6 +82,10 @@ async function main(argv: string[]): Promise<number> {
       'max-repos': { type: 'string' },
       'release-budget': { type: 'string' },
       'release-ttl-hours': { type: 'string' },
+      mode: { type: 'string' },
+      since: { type: 'string' },
+      'keep-days': { type: 'string' },
+      vacuum: { type: 'boolean', default: false },
       scope: { type: 'string' },
       batch: { type: 'string' },
       check: { type: 'boolean', default: false },
@@ -112,18 +119,118 @@ async function main(argv: string[]): Promise<number> {
     case 'scan': {
       const db = openDb(paths.dbPath);
       try {
+        const modeValue = str(values, 'mode');
+        if (modeValue !== undefined && modeValue !== 'full' && modeValue !== 'incremental') {
+          throw new Error(`unknown mode: ${modeValue} (expected full|incremental)`);
+        }
+        const since = str(values, 'since');
         const report = await runScan(db, {
           ...(dataDir ? { dataDir } : {}),
           ...(token ? { token } : {}),
           resume: flag(values, 'resume'),
           skipReleases: flag(values, 'skip-releases'),
           withReleases: flag(values, 'with-releases'),
+          ...(modeValue ? { mode: modeValue } : {}),
+          ...(since ? { since } : {}),
           ...(maxRepos !== undefined ? { maxRepos } : {}),
           ...(releaseBudget !== undefined ? { releaseBudget } : {}),
           log: json ? () => {} : (message) => process.stderr.write(`[scan] ${message}\n`),
         });
         emit(json ? report : renderScanReport(report), json);
         return report.status === 'failed' ? 1 : 0;
+      } finally {
+        db.close();
+      }
+    }
+    case 'discover': {
+      const db = openDb(paths.dbPath);
+      try {
+        const since = str(values, 'since');
+        const report = await runDiscover(db, {
+          ...(token ? { token } : {}),
+          ...(since ? { since } : {}),
+          ...(maxRepos !== undefined ? { maxRepos } : {}),
+          log: json ? () => {} : (message) => process.stderr.write(`[discover] ${message}\n`),
+        });
+        if (json) {
+          emit(report, true);
+          return 0;
+        }
+        const lines = [`discover ${report.from} → ${report.to} · 新增 ${report.added} · 更新 ${report.updated} · via ${report.via}`];
+        for (const error of report.errors.slice(0, 20)) lines.push(`  ! ${error.slice(0, 160)}`);
+        emit(lines.join('\n'), false);
+        return 0;
+      } finally {
+        db.close();
+      }
+    }
+    case 'job': {
+      const job = positionals[1] ?? 'daily';
+      const db = openDb(paths.dbPath);
+      try {
+        const jobLog = json ? () => {} : (message: string) => process.stderr.write(`[job ${job}] ${message}\n`);
+        const base = {
+          ...(dataDir ? { dataDir } : {}),
+          ...(token ? { token } : {}),
+        };
+        if (job === 'daily') {
+          const report = await runScan(db, { ...base, mode: 'incremental', since: '1d', log: jobLog });
+          emit(json ? report : renderScanReport(report), json);
+          return report.status === 'failed' ? 1 : 0;
+        }
+        if (job === 'weekly') {
+          const discover = await runDiscover(db, { ...(token ? { token } : {}), since: '7d', log: jobLog });
+          const scan = await runScan(db, { ...base, mode: 'incremental', since: '7d', log: jobLog });
+          if (json) {
+            emit({ discover, scan }, true);
+            return 0;
+          }
+          emit(
+            [
+              `weekly discover：新增 ${discover.added} · 更新 ${discover.updated} · via ${discover.via}`,
+              renderScanReport(scan),
+            ].join('\n\n'),
+            false,
+          );
+          return scan.status === 'failed' ? 1 : 0;
+        }
+        if (job === 'monthly') {
+          const report = await runScan(db, { ...base, mode: 'full', log: jobLog });
+          emit(json ? report : renderScanReport(report), json);
+          return report.status === 'failed' ? 1 : 0;
+        }
+        if (job === 'releases') {
+          const scope = str(values, 'scope') === 'all' ? 'all' : 'mapped';
+          const report = await runReleases(db, {
+            ...(token ? { token } : {}),
+            scope,
+            ...(releaseBudget !== undefined ? { budget: releaseBudget } : {}),
+            log: jobLog,
+          });
+          emit(json ? report : `releases ${report.refreshed}/${report.candidates} refreshed · via ${report.via}`, json);
+          return 0;
+        }
+        throw new Error(`unknown job: ${job} (expected daily|weekly|monthly|releases)`);
+      } finally {
+        db.close();
+      }
+    }
+    case 'maintenance': {
+      const db = openDb(paths.dbPath);
+      try {
+        const result = pruneSnapshots(db, {
+          keepDates: num(values, 'keep-days') ?? 3,
+          vacuum: flag(values, 'vacuum'),
+        });
+        if (json) {
+          emit(result, true);
+          return 0;
+        }
+        emit(
+          `maintenance：删除 ${result.deleted} 行旧快照 · 保留 ${result.keptDates.join(', ') || '(none)'} · 汇总 ${result.months} 个月`,
+          false,
+        );
+        return 0;
       } finally {
         db.close();
       }

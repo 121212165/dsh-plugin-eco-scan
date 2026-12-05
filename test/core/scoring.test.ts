@@ -8,6 +8,7 @@ import {
   adoptionScore,
   ageBucket,
   maintenanceScore,
+  percentile,
   qualityScore,
   rankInSegment,
   scoreRepos,
@@ -140,4 +141,49 @@ test('MAD outliers are flagged and downweighted by half', () => {
   assert.equal(outlier.outlier, true);
   const raw = WEIGHTS.velocity * outlier.components.velocity + WEIGHTS.adoption * outlier.components.adoption + WEIGHTS.quality * outlier.components.quality + WEIGHTS.maintenance * outlier.components.maintenance;
   assert.ok(Math.abs(outlier.score - raw / 2) < 0.02, `${outlier.score} should be half of ${raw}`);
+});
+
+test('percentile interpolates linearly and reports null for an empty input', () => {
+  assert.equal(percentile([], 0.5), null);
+  assert.equal(percentile([1, 2, 3, 4, 5], 0.5), 3);
+  assert.equal(percentile([10, 20, 30], 0), 10);
+  assert.equal(percentile([10, 20, 30], 1), 30);
+  assert.equal(percentile([0, 10], 0.25), 2.5);
+});
+
+test('release downloads above the 99th percentile are capped for adoption only', () => {
+  const base = Array.from({ length: 99 }, (_, index) => input({ repoId: `base/${index}`, releaseDownloads: 0 }));
+  const huge = input({ repoId: 'x/huge', releaseDownloads: 100_000 });
+  const rows = scoreRepos([...base, huge], { now: NOW });
+  const capped = rows.find((row) => row.repoId === 'x/huge');
+  assert.ok(capped);
+  assert.equal(capped.releaseDownloads, 100_000, 'the reported release value stays real');
+  assert.equal(capped.winsorized, true);
+  const cap = percentile([...Array<number>(99).fill(0), 100_000], 0.99);
+  assert.ok(cap !== null);
+  assert.ok(Math.abs(capped.components.adoption - adoptionScore(100, cap)) < 1e-9);
+  assert.ok(capped.components.adoption < adoptionScore(100, 100_000), 'the uncapped value would saturate higher');
+  const normal = rows.find((row) => row.repoId === 'base/0');
+  assert.equal(normal?.releaseDownloads, 0);
+  assert.equal(normal?.winsorized, undefined, 'rows under the cap are not marked');
+});
+
+test('packageStable and mappingSource pass through, and are absent when not supplied', () => {
+  const rows = scoreRepos(
+    [
+      input({ repoId: 'a/one', packageStable: true, mappingSource: 'registry' }),
+      input({ repoId: 'b/two', packageStable: false, mappingSource: null }),
+      input({ repoId: 'c/three' }),
+    ],
+    { now: NOW },
+  );
+  const byId = new Map(rows.map((row) => [row.repoId, row]));
+  assert.equal(byId.get('a/one')?.packageStable, true);
+  assert.equal(byId.get('a/one')?.mappingSource, 'registry');
+  assert.equal(byId.get('b/two')?.packageStable, false);
+  assert.equal(byId.get('b/two')?.mappingSource, null, 'an explicit null is preserved');
+  const plain = byId.get('c/three');
+  assert.ok(plain);
+  assert.equal('packageStable' in plain, false, 'unset optional fields stay absent');
+  assert.equal('mappingSource' in plain, false);
 });

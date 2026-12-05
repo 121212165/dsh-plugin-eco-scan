@@ -216,3 +216,42 @@
 三者均为代理指标，不能当真实 7 日留存 / 卸载率；需要连续每日快照才能真正闭环。
 
 **存量留存风险标注**：`weekly ≥ 1000 且 growth < 0` 标为 `⚠ 存量留存风险`，**不列入首选推荐**。当前 `meta.downloadTop` 中 11/20 为负增长，典型 `dsh-pet` −33.4% / `dsh-skins` −25.7% / `dsh-deep-whale` −23.2%。digest 在 `## RETENTION PROXY & RISK` 与下载榜行内标注。
+
+---
+
+## 12. SQLite 扫描器 schema v4 口径（2026-12 起）
+
+> 本节对应 `src/core/db.ts` 的 migration v4（P1/P2 增量与包级快照改造）。前 1–11 节描述的是 `data/eco-data.json` 快照产物；本节描述 `eco.db` 的**实时扫描库**，两者不是同一份数据，字段不可混用。
+
+**新增/变更表**
+
+| 表 | 主键 | 口径 |
+|---|---|---|
+| `latest_snapshots` | `repo_id` | 每个仓库当前最新状态（stars / npm_weekly / release_downloads / segment）。扫描结束批量物化；`latest` / `top` / `overview` / `coverage` 读取最新合格日时优先用它，保证「只写变化仓」后榜单仍完整。 |
+| `snapshot_npm` | `(scan_date, repo_id, npm_name)` | 包级窗口快照。`weekly` = `range_start..range_end` 的 7 天下载，`prev` = 紧邻的前 7 天；`mapping_source` ∈ manual/awesome/registry/heuristic，`mapping_version` 为生成该映射的扫描时间戳。跨期比较必须按 `npm_name` 对齐，禁止用「仓库下所有包求和」做包级增长。 |
+| `mapping_unmatched` | `repo_id` | 本轮未匹配到 npm 包的仓库（替代旧 `meta.mapping-unmatched-list` 的 1.3 MB JSON 单行）。 |
+| `mapping_ambiguous` | `(repo_id, candidate)` | heuristic 出现同分候选时记录全部候选；这些仓库**不写入映射**，避免任意选择。 |
+| `snapshot_monthly` | `(month, segment)` | 裁剪旧日期前生成的月度聚合（仓库数、stars、周下载合计），供长期趋势读取。 |
+| `scan_stages` | `(scan_id, stage)` | 每阶段 `started_at / duration_ms / requests / items / errors / rate_limit_remaining`。 |
+| `scan_errors` | `id` | 聚合错误：`host / status / kind / occurrences`，可按来源 `GROUP BY`。 |
+| `scan_lock` | `id=1` | 跨进程单实例扫描锁（owner + pid + 心跳），30 分钟无心跳可被接管。 |
+
+**快照事件语义（v4 变更）**
+
+- `snapshots` 自 v4 起是**变更事件表**：只有当 `stars / npm_weekly / release_downloads / segment / segment_confidence` 至少一项变化时才写当天行；不再每轮重写 44.8k 行。
+- 读取任意历史日期 `D` 时使用 as-of 语义：取每个仓库 `scan_date <= D` 的最新一行。最新合格日直接读 `latest_snapshots`，两者在完整扫描后等价。
+- 因此 `snapshots` 单日行数**不再等于当日仓库总数**；`latest_snapshots` 行数才是当前语料规模。不要用某日 `snapshots` 行数判断扫描覆盖。
+- `qualifies` 门禁不变：`latest` 只接受 `scans.status='ok'`，或 checkpoint 含 `snapshot` + `npm` 且 `repo_count >= 上一合格日 90%`；否则回退上一合格日。
+
+**评分与校准口径（P1-3）**
+
+- `velocity` 优先使用 `snapshot_npm` 的**同一 npm 包**窗口值：`weekly(T1) vs weekly(T0)`，仅当 T0/T1 的 `npm_name` 相同才视为 `packageStable=true`；包不稳定时标记但可回退到 `prev` 窗口，不得静默当成零变化。
+- `top` 榜剔除 `archived` 仓库；`release_downloads` 在 adoption 分项按 99 分位 winsorize（仅影响评分，展示值保持真实值）。
+- 校准默认 fail-closed：`n_eff < 30` 或窗口数 `< 2` 或覆盖 `< 20%` 时输出 `not_identifiable`，不输出负 ρ、不伪造相关；只有可识别时才输出 Spearman、Top-K 命中与 bootstrap 95% CI。
+- `weekly = null` / `range_prev = null` 始终表示**未观测**，不是 0；`prev=0` 仍走 `(weekly-prev)/(prev+20)` 平滑。release 累计下载与 npm 周下载不同量纲，不得相加。
+
+**维护与裁剪**
+
+- `eco-core maintenance --keep-days N --vacuum`：保留最近 N 个快照日期，先写 `snapshot_monthly`，再删除更早的 `snapshots` / `snapshot_segments`，最后 `wal_checkpoint(TRUNCATE)` + `VACUUM` + `PRAGMA optimize`。
+- `mapping --unmatched` 直接读 `mapping_unmatched` / `repo_npm_map`，不再解析 meta JSON。
+- npm search 页写 `etag_cache`（key 前缀 `npm-search:`，TTL 24h）；`etag_cache.fetched_at` 是唯一 TTL 依据。

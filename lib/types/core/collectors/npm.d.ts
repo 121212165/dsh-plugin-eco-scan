@@ -18,6 +18,12 @@ export interface NpmSearchOptions {
     pageSize?: number;
     maxPages?: number;
     maxPackages?: number;
+    /** Optional search-page cache. The collector does no TTL: the caller owns
+     * expiry and can drop entries whenever it likes. */
+    cache?: {
+        get(key: string): string | null;
+        put(key: string, body: string): void;
+    };
     log?: (message: string) => void;
 }
 export interface NpmSearchResult {

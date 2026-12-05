@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, mock, test } from 'node:test';
 
 import { buildExport, buildPanel } from '../../src/core/exporters.ts';
-import { putMapping, upsertNpmPackage, writeSnapshot } from '../../src/core/storage.ts';
+import { putMapping, upsertNpmPackage, writeLatestSnapshot, writeSnapshot } from '../../src/core/storage.ts';
 import { seedRepo, tempDb, work } from './helpers.ts';
 
 const generatedAt = '2026-10-29T12:34:56.000Z';
@@ -63,6 +63,53 @@ test('JSON report carries v2, coverage percentages and the scored top', () => {
   assert.equal(report.top[0]?.repoId, 'alice/alpha');
   assert.equal(report.segments.length, 2);
   assert.equal(report.diff.find((row) => row.repoId === 'alice/alpha')?.npmDelta, 100);
+});
+
+test('a materialised latest day keeps carried-forward repos in coverage, top and segments', () => {
+  const db = seed();
+  writeSnapshot(db, {
+    repoId: 'alice/alpha',
+    date: '2026-10-30',
+    stars: 130,
+    npmWeekly: 250,
+    releaseDownloads: 30,
+    segment: 'cost-budget',
+    segmentConfidence: 0.9,
+  });
+  writeLatestSnapshot(db, {
+    repoId: 'alice/alpha',
+    date: '2026-10-30',
+    stars: 130,
+    npmWeekly: 250,
+    releaseDownloads: 30,
+    segment: 'cost-budget',
+    segmentConfidence: 0.9,
+  });
+  // bob only changed in latest_snapshots, not in the day's snapshot rows.
+  writeLatestSnapshot(db, {
+    repoId: 'bob/beta',
+    date: '2026-10-30',
+    stars: 30,
+    npmWeekly: null,
+    releaseDownloads: null,
+    segment: 'tools-devx',
+    segmentConfidence: 0.8,
+  });
+
+  const report = JSON.parse(buildExport({ db, format: 'json' }).content) as {
+    date: string;
+    coverage: { repos: number; mapped: number; withWeekly: number; withReleases: number };
+    segments: { segment: string }[];
+    top: { repoId: string }[];
+    diff: unknown[];
+  };
+  assert.equal(report.date, '2026-10-30');
+  assert.equal(report.coverage.repos, 2);
+  assert.equal(report.coverage.mapped, 1);
+  assert.equal(report.coverage.withWeekly, 1, 'the materialised day drives the weekly coverage');
+  assert.deepEqual(report.segments.map((row) => row.segment).sort(), ['cost-budget', 'tools-devx']);
+  assert.equal(report.top[0]?.repoId, 'alice/alpha');
+  assert.equal(report.diff.length, 2, 'the carried-forward repo still shows up in the diff');
 });
 
 test('JSONL stays v1-readable and adds the v2 fields for every snapshot', () => {

@@ -13,6 +13,8 @@ import type {
   ScanRecord,
   ScanStatus,
   SegmentLabel,
+  SnapshotNpmRow,
+  SnapshotNpmWrite,
   SnapshotRow,
   SnapshotWrite,
   StoredRepo,
@@ -189,35 +191,90 @@ export function writeSnapshot(db: EcoDb, snapshot: SnapshotWrite, now = new Date
   );
 }
 
-export function snapshotDates(db: EcoDb): string[] {
-  return (db.raw.prepare('SELECT DISTINCT scan_date FROM snapshots ORDER BY scan_date').all() as { scan_date: string }[]).map(
-    (row) => row.scan_date,
+/** Event-style write: a snapshot row is only touched when one of its measured
+ * columns actually changed, so unchanged repos cost a failed conflict check. */
+export function writeSnapshotIfChanged(db: EcoDb, snapshot: SnapshotWrite, now = new Date().toISOString()): boolean {
+  const result = stmt(
+    db,
+    `INSERT INTO snapshots (repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(repo_id, scan_date) DO UPDATE SET
+       stars = excluded.stars,
+       npm_weekly = excluded.npm_weekly,
+       release_downloads = excluded.release_downloads,
+       segment = excluded.segment,
+       segment_confidence = excluded.segment_confidence
+     WHERE excluded.stars IS NOT snapshots.stars
+        OR IFNULL(excluded.npm_weekly, -1) IS NOT IFNULL(snapshots.npm_weekly, -1)
+        OR IFNULL(excluded.release_downloads, -1) IS NOT IFNULL(snapshots.release_downloads, -1)
+        OR excluded.segment IS NOT snapshots.segment
+        OR IFNULL(excluded.segment_confidence, -1) IS NOT IFNULL(snapshots.segment_confidence, -1)`,
+  ).run(
+    normalizeRepoId(snapshot.repoId),
+    snapshot.date,
+    snapshot.stars,
+    snapshot.npmWeekly,
+    snapshot.releaseDownloads,
+    snapshot.segment,
+    snapshot.segmentConfidence,
+    now,
+  );
+  return Number(result.changes) > 0;
+}
+
+/** Materialised current value per repo; read paths use this instead of scanning
+ * every historical snapshot row. */
+export function writeLatestSnapshot(db: EcoDb, snapshot: SnapshotWrite, now = new Date().toISOString()): void {
+  stmt(
+    db,
+    `INSERT INTO latest_snapshots (repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(repo_id) DO UPDATE SET
+       scan_date = excluded.scan_date,
+       stars = excluded.stars,
+       npm_weekly = excluded.npm_weekly,
+       release_downloads = excluded.release_downloads,
+       segment = excluded.segment,
+       segment_confidence = excluded.segment_confidence,
+       updated_at = excluded.updated_at`,
+  ).run(
+    normalizeRepoId(snapshot.repoId),
+    snapshot.date,
+    snapshot.stars,
+    snapshot.npmWeekly,
+    snapshot.releaseDownloads,
+    snapshot.segment,
+    snapshot.segmentConfidence,
+    now,
   );
 }
 
-export function latestSnapshotDate(db: EcoDb): string | null {
-  const row = db.raw.prepare('SELECT MAX(scan_date) AS date FROM snapshots').get() as { date: string | null } | undefined;
+export function materializedSnapshotDate(db: EcoDb): string | null {
+  const row = db.raw.prepare('SELECT MAX(scan_date) AS date FROM latest_snapshots').get() as { date: string | null } | undefined;
   return row?.date ?? null;
 }
 
-export function snapshotCount(db: EcoDb): number {
-  const row = db.raw.prepare('SELECT COUNT(*) AS n FROM snapshots').get() as { n: number } | undefined;
-  return row?.n ?? 0;
+export function isMaterializedDate(db: EcoDb, date: string): boolean {
+  const row = db.raw.prepare('SELECT 1 AS hit FROM latest_snapshots WHERE scan_date = ? LIMIT 1').get(date) as
+    | { hit: number }
+    | undefined;
+  return row !== undefined;
 }
 
-export function snapshotsForDate(db: EcoDb, date: string): SnapshotRow[] {
-  const rows = db.raw.prepare('SELECT * FROM snapshots WHERE scan_date = ? ORDER BY repo_id').all(date) as {
-    id: number;
-    repo_id: string;
-    scan_date: string;
-    stars: number;
-    npm_weekly: number | null;
-    release_downloads: number | null;
-    segment: string;
-    segment_confidence: number | null;
-    created_at: string;
-  }[];
-  return rows.map((row) => ({
+interface SnapshotDbRow {
+  id: number;
+  repo_id: string;
+  scan_date: string;
+  stars: number;
+  npm_weekly: number | null;
+  release_downloads: number | null;
+  segment: string;
+  segment_confidence: number | null;
+  created_at: string;
+}
+
+function toSnapshotRow(row: SnapshotDbRow): SnapshotRow {
+  return {
     id: row.id,
     repoId: row.repo_id,
     date: row.scan_date,
@@ -227,14 +284,225 @@ export function snapshotsForDate(db: EcoDb, date: string): SnapshotRow[] {
     segment: row.segment,
     segmentConfidence: row.segment_confidence,
     createdAt: row.created_at,
-  }));
+  };
+}
+
+export function latestSnapshotRows(db: EcoDb): SnapshotRow[] {
+  const date = materializedSnapshotDate(db);
+  if (date === null) return [];
+  const rows = db.raw
+    .prepare(
+      `SELECT 0 AS id, repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence,
+         updated_at AS created_at
+       FROM latest_snapshots WHERE scan_date = ? ORDER BY repo_id`,
+    )
+    .all(date) as unknown as SnapshotDbRow[];
+  return rows.map(toSnapshotRow);
+}
+
+/** As-of read: every repo's most recent snapshot on or before `date`, so a day
+ * that only wrote changed repos still yields a complete population. The
+ * materialised date is served by its exact rows instead of the join. */
+export function snapshotsAsOf(db: EcoDb, date: string): SnapshotRow[] {
+  if (date === materializedSnapshotDate(db)) {
+    const exact = db.raw.prepare('SELECT * FROM snapshots WHERE scan_date = ? ORDER BY repo_id').all(date) as unknown as SnapshotDbRow[];
+    return exact.map(toSnapshotRow);
+  }
+  const rows = db.raw
+    .prepare(
+      `SELECT s.* FROM snapshots s
+       JOIN (SELECT repo_id, MAX(scan_date) AS d FROM snapshots WHERE scan_date <= ? GROUP BY repo_id) x
+         ON x.repo_id = s.repo_id AND x.d = s.scan_date
+       ORDER BY s.repo_id`,
+    )
+    .all(date) as unknown as SnapshotDbRow[];
+  return rows.map(toSnapshotRow);
+}
+
+export function snapshotDates(db: EcoDb): string[] {
+  return (
+    db.raw
+      .prepare('SELECT scan_date FROM snapshots UNION SELECT scan_date FROM latest_snapshots ORDER BY scan_date')
+      .all() as { scan_date: string }[]
+  ).map((row) => row.scan_date);
+}
+
+export function latestSnapshotDate(db: EcoDb): string | null {
+  const row = db.raw
+    .prepare('SELECT MAX(scan_date) AS date FROM (SELECT scan_date FROM snapshots UNION SELECT scan_date FROM latest_snapshots)')
+    .get() as { date: string | null } | undefined;
+  return row?.date ?? null;
+}
+
+export function snapshotCount(db: EcoDb): number {
+  const row = db.raw.prepare('SELECT COUNT(*) AS n FROM snapshots').get() as { n: number } | undefined;
+  return row?.n ?? 0;
+}
+
+export function snapshotsForDate(db: EcoDb, date: string): SnapshotRow[] {
+  if (date === materializedSnapshotDate(db)) return latestSnapshotRows(db);
+  return snapshotsAsOf(db, date);
 }
 
 export function previousSnapshotDate(db: EcoDb, date: string): string | null {
-  const row = db.raw.prepare('SELECT MAX(scan_date) AS date FROM snapshots WHERE scan_date < ?').get(date) as
-    | { date: string | null }
-    | undefined;
+  const row = db.raw
+    .prepare(
+      `SELECT MAX(scan_date) AS date FROM (
+         SELECT scan_date FROM snapshots WHERE scan_date < ?
+         UNION SELECT scan_date FROM latest_snapshots WHERE scan_date < ?
+       )`,
+    )
+    .get(date, date) as { date: string | null } | undefined;
   return row?.date ?? null;
+}
+
+/** Per-package window snapshot; keyed by scan date so historical package
+ * identity survives later mapping rebuilds. */
+export function writeSnapshotNpm(db: EcoDb, row: SnapshotNpmWrite): void {
+  stmt(
+    db,
+    `INSERT INTO snapshot_npm (scan_date, repo_id, npm_name, range_start, range_end, weekly, prev, mapping_source, mapping_version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(scan_date, repo_id, npm_name) DO UPDATE SET
+       range_start = excluded.range_start,
+       range_end = excluded.range_end,
+       weekly = excluded.weekly,
+       prev = excluded.prev,
+       mapping_source = excluded.mapping_source,
+       mapping_version = excluded.mapping_version`,
+  ).run(
+    row.scanDate,
+    normalizeRepoId(row.repoId),
+    row.npmName,
+    row.rangeStart,
+    row.rangeEnd,
+    row.weekly,
+    row.prev,
+    row.mappingSource,
+    row.mappingVersion,
+  );
+}
+
+export function snapshotNpmRows(db: EcoDb, scanDate: string): SnapshotNpmRow[] {
+  const rows = db.raw
+    .prepare(
+      `SELECT scan_date, repo_id, npm_name, range_start, range_end, weekly, prev, mapping_source, mapping_version
+       FROM snapshot_npm WHERE scan_date = ? ORDER BY repo_id, npm_name`,
+    )
+    .all(scanDate) as {
+    scan_date: string;
+    repo_id: string;
+    npm_name: string;
+    range_start: string;
+    range_end: string;
+    weekly: number | null;
+    prev: number | null;
+    mapping_source: SnapshotNpmRow['mappingSource'];
+    mapping_version: string;
+  }[];
+  return rows.map((row) => ({
+    scanDate: row.scan_date,
+    repoId: row.repo_id,
+    npmName: row.npm_name,
+    rangeStart: row.range_start,
+    rangeEnd: row.range_end,
+    weekly: row.weekly,
+    prev: row.prev,
+    mappingSource: row.mapping_source,
+    mappingVersion: row.mapping_version,
+  }));
+}
+
+/** Replaces the unmatched/ambiguous diagnostics wholesale, matching the shape
+ * the mapping stage computes each run. */
+export function replaceMappingCandidates(
+  db: EcoDb,
+  unmatched: readonly string[],
+  ambiguous: readonly { repoId: string; candidates: readonly string[] }[],
+  now = new Date().toISOString(),
+): void {
+  transaction(db, () => {
+    db.raw.prepare('DELETE FROM mapping_unmatched').run();
+    db.raw.prepare('DELETE FROM mapping_ambiguous').run();
+    const insertUnmatched = db.raw.prepare('INSERT OR REPLACE INTO mapping_unmatched (repo_id, updated_at) VALUES (?, ?)');
+    for (const repoId of unmatched) insertUnmatched.run(normalizeRepoId(repoId), now);
+    const insertAmbiguous = db.raw.prepare(
+      'INSERT OR REPLACE INTO mapping_ambiguous (repo_id, candidate, updated_at) VALUES (?, ?, ?)',
+    );
+    for (const entry of ambiguous) {
+      for (const candidate of entry.candidates) insertAmbiguous.run(normalizeRepoId(entry.repoId), candidate, now);
+    }
+  });
+}
+
+export function mappingUnmatchedRows(db: EcoDb): string[] {
+  return (db.raw.prepare('SELECT repo_id FROM mapping_unmatched ORDER BY repo_id').all() as { repo_id: string }[]).map(
+    (row) => row.repo_id,
+  );
+}
+
+export function mappingAmbiguousRows(db: EcoDb): { repoId: string; candidates: string[] }[] {
+  const rows = db.raw
+    .prepare('SELECT repo_id, candidate FROM mapping_ambiguous ORDER BY repo_id, candidate')
+    .all() as { repo_id: string; candidate: string }[];
+  const grouped: { repoId: string; candidates: string[] }[] = [];
+  for (const row of rows) {
+    const last = grouped[grouped.length - 1];
+    if (last && last.repoId === row.repo_id) last.candidates.push(row.candidate);
+    else grouped.push({ repoId: row.repo_id, candidates: [row.candidate] });
+  }
+  return grouped;
+}
+
+export interface PruneSnapshotsResult {
+  deleted: number;
+  keptDates: string[];
+  months: number;
+}
+
+/** Keeps the newest snapshot dates, rolls up every remaining month into
+ * snapshot_monthly, and optionally compacts the file afterwards. */
+export function pruneSnapshots(
+  db: EcoDb,
+  options: { keepDates?: number; vacuum?: boolean } = {},
+): PruneSnapshotsResult {
+  const requested = options.keepDates ?? 3;
+  const keepCount = Math.max(1, Number.isFinite(requested) ? Math.trunc(requested) : 3);
+  const allDates = (
+    db.raw.prepare('SELECT DISTINCT scan_date FROM snapshots ORDER BY scan_date').all() as { scan_date: string }[]
+  ).map((row) => row.scan_date);
+  if (!allDates.length) return { deleted: 0, keptDates: [], months: 0 };
+  const keptDates = allDates.slice(-keepCount);
+  const now = new Date().toISOString();
+
+  const result = transaction(db, () => {
+    db.raw
+      .prepare(
+        `INSERT OR REPLACE INTO snapshot_monthly (month, segment, repos, stars, weekly_downloads, updated_at)
+         SELECT substr(scan_date, 1, 7) AS month, segment, COUNT(*) AS repos, SUM(stars) AS stars,
+                SUM(COALESCE(npm_weekly, 0)) AS weekly_downloads, ? AS updated_at
+         FROM snapshots GROUP BY month, segment`,
+      )
+      .run(now);
+    const monthsRow = db.raw
+      .prepare('SELECT COUNT(DISTINCT substr(scan_date, 1, 7)) AS n FROM snapshots')
+      .get() as { n: number } | undefined;
+    const placeholders = keptDates.map(() => '?').join(',');
+    db.raw.prepare(`DELETE FROM snapshot_segments WHERE scan_date NOT IN (${placeholders})`).run(...keptDates);
+    const removed = db.raw.prepare(`DELETE FROM snapshots WHERE scan_date NOT IN (${placeholders})`).run(...keptDates);
+    return { deleted: Number(removed.changes), keptDates, months: monthsRow?.n ?? 0 };
+  });
+
+  if (options.vacuum) {
+    try {
+      db.raw.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // A live reader can keep the WAL busy; VACUUM still shrinks the file.
+    }
+    db.raw.exec('VACUUM');
+    db.raw.exec('PRAGMA optimize');
+  }
+  return result;
 }
 
 /** Replaces a repo's labels without opening its own transaction so callers can
@@ -537,11 +805,11 @@ export function putReleaseCache(
     .run(normalizeRepoId(repoId), downloads, etag, recentDownloads, now);
 }
 
-export function getEtag(db: EcoDb, key: string): { etag: string; body: string | null } | null {
-  const row = db.raw.prepare('SELECT etag, body FROM etag_cache WHERE key = ?').get(key) as
-    | { etag: string; body: string | null }
+export function getEtag(db: EcoDb, key: string): { etag: string; body: string | null; fetchedAt: string } | null {
+  const row = db.raw.prepare('SELECT etag, body, fetched_at FROM etag_cache WHERE key = ?').get(key) as
+    | { etag: string; body: string | null; fetched_at: string }
     | undefined;
-  return row ?? null;
+  return row ? { etag: row.etag, body: row.body, fetchedAt: row.fetched_at } : null;
 }
 
 export function putEtag(db: EcoDb, key: string, etag: string, body: string | null, now = new Date().toISOString()): void {

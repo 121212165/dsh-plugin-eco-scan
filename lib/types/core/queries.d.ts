@@ -15,6 +15,14 @@ export interface ScoredSet {
  * and still wrote at least 90% of the previous day's rows. */
 export declare function qualifiedLatestSnapshotDate(db: EcoDb): string | null;
 export declare function scoredSet(db: EcoDb, date?: string, now?: Date): ScoredSet;
+export declare function topRowsFromSet(db: EcoDb, set: ScoredSet, options?: {
+    segment?: string | null;
+    limit?: number;
+    includeInsufficient?: boolean;
+}): {
+    date: string | null;
+    rows: TopRow[];
+};
 export declare function topRows(db: EcoDb, options?: {
     segment?: string | null;
     limit?: number;

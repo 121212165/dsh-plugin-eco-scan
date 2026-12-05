@@ -12,9 +12,21 @@ import {
   scoreSummary,
   scoredSet,
   topRows,
+  topRowsFromSet,
   unmatchedRepos,
 } from '../../src/core/queries.ts';
-import { finishScan, putMapping, replaceSegments, startScan, updateScan, upsertNpmPackage, writeSnapshot, writeSnapshotSegments } from '../../src/core/storage.ts';
+import {
+  finishScan,
+  putMapping,
+  replaceSegments,
+  startScan,
+  updateScan,
+  upsertNpmPackage,
+  writeLatestSnapshot,
+  writeSnapshot,
+  writeSnapshotNpm,
+  writeSnapshotSegments,
+} from '../../src/core/storage.ts';
 import { seedRepo, tempDb } from './helpers.ts';
 
 function snap(repoId: string, date: string, fields: Partial<{ stars: number; npmWeekly: number | null; releaseDownloads: number | null; segment: string }> = {}) {
@@ -264,4 +276,110 @@ test('snapshot dates without any scan row are still readable as the latest day',
   writeSnapshot(db, snap('alice/alpha', '2026-10-29', { npmWeekly: 200 }));
   assert.equal(qualifiedLatestSnapshotDate(db), '2026-10-29');
   assert.equal(topRows(db).date, '2026-10-29');
+});
+
+test('scoredSet uses the package window and marks a stable package', () => {
+  const { db } = tempDb();
+  seedRepo(db, 'alice/pkg');
+  writeSnapshot(db, snap('alice/pkg', '2026-10-28', { npmWeekly: 999 }));
+  writeSnapshot(db, snap('alice/pkg', '2026-10-29', { npmWeekly: 999 }));
+  writeSnapshotNpm(db, {
+    scanDate: '2026-10-28',
+    repoId: 'alice/pkg',
+    npmName: 'the-package',
+    rangeStart: '2026-10-21',
+    rangeEnd: '2026-10-28',
+    weekly: 100,
+    prev: 80,
+    mappingSource: 'manual',
+    mappingVersion: 'v1',
+  });
+  writeSnapshotNpm(db, {
+    scanDate: '2026-10-29',
+    repoId: 'alice/pkg',
+    npmName: 'the-package',
+    rangeStart: '2026-10-22',
+    rangeEnd: '2026-10-29',
+    weekly: 150,
+    prev: 100,
+    mappingSource: 'manual',
+    mappingVersion: 'v1',
+  });
+
+  const set = scoredSet(db);
+  const row = set.scores.find((entry) => entry.repoId === 'alice/pkg');
+  assert.ok(row);
+  assert.equal(row.npmWeekly, 150, 'package weekly wins over the repo-wide snapshot sum');
+  assert.equal(row.packageStable, true);
+  assert.equal(row.mappingSource, 'manual');
+  assert.ok((row.growthRate ?? 0) > 0);
+});
+
+test('archived repos are excluded from the scored set and top rows', () => {
+  const { db } = tempDb();
+  seedRepo(db, 'alice/live', { archived: false });
+  seedRepo(db, 'bob/dead', { archived: true });
+  writeSnapshot(db, snap('alice/live', '2026-10-28', { npmWeekly: 10 }));
+  writeSnapshot(db, snap('alice/live', '2026-10-29', { npmWeekly: 20 }));
+  writeSnapshot(db, snap('bob/dead', '2026-10-28', { npmWeekly: 1000 }));
+  writeSnapshot(db, snap('bob/dead', '2026-10-29', { npmWeekly: 2000 }));
+
+  const set = scoredSet(db);
+  assert.ok(!set.scores.some((row) => row.repoId === 'bob/dead'));
+  const top = topRows(db, { includeInsufficient: true, limit: 10 });
+  assert.ok(!top.rows.some((row) => row.repoId === 'bob/dead'));
+});
+
+test('a materialised latest day still serves every repo for reads', () => {
+  const { db } = tempDb();
+  seedRepo(db, 'alice/one');
+  seedRepo(db, 'bob/two');
+  for (const date of ['2026-10-28', '2026-10-29']) {
+    writeSnapshot(db, snap('alice/one', date, { npmWeekly: 100 }));
+    writeSnapshot(db, snap('bob/two', date, { npmWeekly: 50 }));
+  }
+  // Day three only rewrites alice; bob is carried forward in latest_snapshots.
+  writeSnapshot(db, snap('alice/one', '2026-10-30', { npmWeekly: 300 }));
+  writeLatestSnapshot(db, {
+    repoId: 'alice/one',
+    date: '2026-10-30',
+    stars: 10,
+    npmWeekly: 300,
+    releaseDownloads: null,
+    segment: 'tools-devx',
+    segmentConfidence: 0.9,
+  });
+  writeLatestSnapshot(db, {
+    repoId: 'bob/two',
+    date: '2026-10-30',
+    stars: 10,
+    npmWeekly: 50,
+    releaseDownloads: null,
+    segment: 'tools-devx',
+    segmentConfidence: 0.9,
+  });
+
+  const set = scoredSet(db);
+  assert.equal(set.date, '2026-10-30');
+  assert.equal(set.scores.length, 2, 'the carried-forward repo is still scored');
+  assert.ok(set.scores.some((row) => row.repoId === 'bob/two'));
+
+  const overviewRows = overview(db);
+  assert.equal(overviewRows.date, '2026-10-30');
+  assert.equal(overviewRows.totalRepos, 2);
+
+  assert.equal(coverage(db).withWeekly, 2);
+
+  const diff = diffRows(db);
+  assert.equal(diff.to, '2026-10-30');
+  assert.equal(diff.rows.length, 2);
+});
+
+test('topRowsFromSet matches topRows on the same data', () => {
+  const db = seedTwoDays();
+  const set = scoredSet(db);
+  assert.deepEqual(
+    topRowsFromSet(db, set, { limit: 10, includeInsufficient: true }),
+    topRows(db, { limit: 10, includeInsufficient: true }),
+  );
 });

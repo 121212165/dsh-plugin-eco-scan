@@ -67,7 +67,9 @@ test('migration writes repos, snapshots and legacy segments once', () => {
   assert.ok(fresh, 'repo ids are normalized to lower-case');
   assert.equal(fresh.stars, 150, 'the newest snapshot wins the legacy star count');
   assert.equal(snapshotsForDate(db, '2026-09-01').length, 2);
-  assert.equal(snapshotsForDate(db, '2026-10-01').length, 1);
+  // v4 reads historical dates as-of: bob/telemetry has no new row on 10-01,
+  // so its 09-01 observation is carried forward instead of disappearing.
+  assert.equal(snapshotsForDate(db, '2026-10-01').length, 2);
   assert.deepEqual(segmentsForRepo(db, 'alice/eco-scan'), [{ segment: 'cost-budget', confidence: 0.5, source: 'legacy' }]);
   assert.ok(meta(db, 'v1-migrated-at'));
   assert.equal(meta(db, 'v1-migrated-dir'), path);

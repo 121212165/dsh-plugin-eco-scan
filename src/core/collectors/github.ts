@@ -76,6 +76,30 @@ query EcoDetails($ids: [ID!]!) {
   }
 }`;
 
+/** Refresh query: the mutable facts that change between scans plus
+ * package.json, without the expensive CI/test/contributor fields. */
+export const REFRESH_QUERY = `
+query EcoRefresh($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Repository {
+      id
+      nameWithOwner
+      description
+      stargazerCount
+      forkCount
+      issues(states: OPEN) { totalCount }
+      primaryLanguage { name }
+      licenseInfo { spdxId }
+      repositoryTopics(first: 20) { nodes { topic { name } } }
+      createdAt
+      pushedAt
+      isArchived
+      defaultBranchRef { target { ... on Commit { committedDate } } }
+      packageJson: object(expression: "HEAD:package.json") { ... on Blob { text } }
+    }
+  }
+}`;
+
 export interface GithubOptions {
   token?: string;
   queries?: readonly string[];
@@ -287,9 +311,74 @@ function applyDetails(target: RepoFacts, node: Record<string, unknown>): void {
   target.testsCount = (testDir?.length ?? 0) + (testsDir?.length ?? 0);
   target.contributors = isRecord(node.mentionableUsers) ? asNumber(node.mentionableUsers.totalCount) : null;
   target.issueCloseHours = closeHours(node.recentIssues);
+  applyPackageJson(target, node);
+}
+
+/** Fill package.json name/repository from the Blob. Kept separate from
+ * applyDetails because the refresh query returns package.json but not the
+ * CI/test/contributor fields. */
+function applyPackageJson(target: RepoFacts, node: Record<string, unknown>): void {
   const pkg = parsePackageJson(node.packageJson);
   target.pkgName = pkg.name;
   target.pkgRepository = pkg.repository;
+}
+
+export interface RefreshResult {
+  repos: RepoFacts[];
+  errors: string[];
+  batches: number;
+}
+
+/** Refresh mutable repo facts by GraphQL node id. Unlike enrichDetails this
+ * does not touch ci/tests/contributors/issueCloseHours: the refresh query does
+ * not return them and overwriting measured values with nulls would be wrong. */
+export async function refreshReposByIds(
+  http: HttpClient,
+  repos: readonly { id: string; nodeId: string }[],
+  options: GithubOptions = {},
+): Promise<RefreshResult> {
+  const requested = new Map<string, string>();
+  for (const repo of repos) {
+    if (!repo.nodeId) continue;
+    const id = normalizeRepoId(repo.id);
+    if (!requested.has(id)) requested.set(id, repo.nodeId);
+  }
+  const entries = [...requested.entries()].map(([id, nodeId]) => ({ id, nodeId }));
+  const batchSize = Math.max(1, options.detailBatchSize ?? 100);
+  const errors: string[] = [];
+  const out: RepoFacts[] = [];
+  let batches = 0;
+  for (let index = 0; index < entries.length; index += batchSize) {
+    const batch = entries.slice(index, index + batchSize);
+    batches++;
+    try {
+      const data = await graphql<Record<string, unknown>>(
+        http,
+        options.token,
+        REFRESH_QUERY,
+        { ids: batch.map((entry) => entry.nodeId) },
+      );
+      errors.push(...warnings(data));
+      if (!Array.isArray(data.nodes)) continue;
+      const byNode = new Map(batch.map((entry) => [entry.nodeId, entry.id]));
+      for (const node of data.nodes) {
+        if (!isRecord(node)) continue;
+        const nodeId = asString(node.id);
+        if (!nodeId) continue;
+        const requestedId = byNode.get(nodeId);
+        if (!requestedId) continue;
+        const facts = fromSearchNode(node as GraphqlSearchNode);
+        if (!facts) continue;
+        facts.id = requestedId;
+        applyPackageJson(facts, node);
+        out.push(facts);
+      }
+      options.log?.(`github.refresh batch=${batches} refreshed=${out.length}`);
+    } catch (error) {
+      errors.push(`refresh batch ${batches}: ${errorText(error)}`);
+    }
+  }
+  return { repos: out, errors, batches };
 }
 
 const MAX_PACKAGE_JSON_BYTES = 200 * 1024;

@@ -2,8 +2,15 @@
  * from the snapshots table, so scores are recomputable and auditable rather
  * than being opaque numbers written by a previous run. */
 import type { EcoDb } from './db.ts';
-import { allSegments, previousSnapshotDate, snapshotDates, snapshotsForDate } from './storage.ts';
-import type { DiffRow, OverviewRow, StoredRepo, TopRow } from './types.ts';
+import {
+  allSegments,
+  isMaterializedDate,
+  previousSnapshotDate,
+  snapshotDates,
+  snapshotNpmRows,
+  snapshotsForDate,
+} from './storage.ts';
+import type { DiffRow, OverviewRow, SnapshotNpmRow, StoredRepo, TopRow } from './types.ts';
 import { round } from './util.ts';
 import { scoreRepos, type ScoreInput, type ScoreResult } from './scoring.ts';
 
@@ -22,6 +29,7 @@ interface ScoreQueryRow {
   mapConfidence: number | null;
   pkgWeekly: number | null;
   pkgPrev: number | null;
+  archived: boolean;
 }
 
 export interface ScoredSet {
@@ -32,7 +40,7 @@ export interface ScoredSet {
 
 const SCORE_COLUMNS = `s.repo_id, s.stars, s.npm_weekly, s.release_downloads, s.segment,
        r.created_at, r.pushed_at, r.ci, r.tests_count, r.issue_close_hours,
-       m.npm_name, m.confidence, p.weekly_downloads, p.range_prev`;
+       m.npm_name, m.confidence, p.weekly_downloads, p.range_prev, r.archived`;
 
 /** Arrays instead of one object per row: at 10k repos the row shape is the
  * dominant allocation, and the column order is fixed by SCORE_COLUMNS. */
@@ -52,6 +60,7 @@ function rowFromArray(values: unknown[]): ScoreQueryRow {
     mapConfidence: values[11] === null || values[11] === undefined ? null : Number(values[11]),
     pkgWeekly: values[12] === null || values[12] === undefined ? null : Number(values[12]),
     pkgPrev: values[13] === null || values[13] === undefined ? null : Number(values[13]),
+    archived: Number(values[14] ?? 0) !== 0,
   };
 }
 
@@ -101,10 +110,7 @@ export function qualifiedLatestSnapshotDate(db: EcoDb): string | null {
     const previousDate = dates[index + 1];
     let previousCount: number | null = null;
     if (previousDate) {
-      const row = db.raw.prepare('SELECT COUNT(*) AS n FROM snapshots WHERE scan_date = ?').get(previousDate) as
-        | { n: number }
-        | undefined;
-      previousCount = row?.n ?? 0;
+      previousCount = snapshotsForDate(db, previousDate).length;
     }
     const qualified = scans.some((scan) => {
       const done = checkpointDone(scan.checkpoint);
@@ -118,24 +124,45 @@ export function qualifiedLatestSnapshotDate(db: EcoDb): string | null {
   return dates[0]!;
 }
 
+/** True when package `a` should represent a repo ahead of `b`: the highest
+ * non-null weekly first, then the lexicographically smallest package name so
+ * the choice is deterministic across runs. */
+function betterPackage(a: SnapshotNpmRow, b: SnapshotNpmRow): boolean {
+  if (a.weekly !== null && b.weekly === null) return true;
+  if (a.weekly === null && b.weekly !== null) return false;
+  if (a.weekly !== null && b.weekly !== null && a.weekly !== b.weekly) return a.weekly > b.weekly;
+  return a.npmName < b.npmName;
+}
+
 export function scoredSet(db: EcoDb, date?: string, now = new Date()): ScoredSet {
   const target = date ?? qualifiedLatestSnapshotDate(db);
   if (!target) return { date: null, previousDate: null, scores: [] };
   const previous = previousSnapshotDate(db, target);
+
   const prevWeekly = new Map<string, number | null>();
   if (previous) {
-    const statement = db.raw.prepare('SELECT repo_id, npm_weekly FROM snapshots WHERE scan_date = ?');
-    statement.setReturnArrays(true);
-    for (const row of statement.all(previous) as unknown as unknown[][]) {
-      prevWeekly.set(String(row[0]), row[1] === null || row[1] === undefined ? null : Number(row[1]));
-    }
+    for (const row of snapshotsForDate(db, previous)) prevWeekly.set(row.repoId, row.npmWeekly);
   }
 
-  // One join instead of three: snapshot + repo facts + the best-confidence npm
-  // mapping and its package, so a 10k-repo day materialises once.
+  // Package-level identity: snapshot npm_weekly is a repo-wide sum over a
+  // mapping that is rebuilt every scan, so the per-package window written at
+  // snapshot time is the only stable cross-date baseline.
+  const bestPackage = new Map<string, SnapshotNpmRow>();
+  for (const pkg of snapshotNpmRows(db, target)) {
+    const current = bestPackage.get(pkg.repoId);
+    if (!current || betterPackage(pkg, current)) bestPackage.set(pkg.repoId, pkg);
+  }
+  const prevByKey = new Map<string, SnapshotNpmRow>();
+  if (previous) {
+    for (const pkg of snapshotNpmRows(db, previous)) prevByKey.set(`${pkg.repoId}\u0000${pkg.npmName}`, pkg);
+  }
+
+  // The source table is selected from a boolean, never from user input: the
+  // materialised latest day is a full population, older days are exact rows.
+  const source = isMaterializedDate(db, target) ? 'latest_snapshots' : 'snapshots';
   const statement = db.raw.prepare(
     `SELECT ${SCORE_COLUMNS}
-     FROM snapshots s
+     FROM ${source} s
      JOIN repos r ON r.id = s.repo_id
      LEFT JOIN repo_npm_map m ON m.repo_id = s.repo_id
      LEFT JOIN npm_packages p ON p.name = m.npm_name
@@ -146,6 +173,7 @@ export function scoredSet(db: EcoDb, date?: string, now = new Date()): ScoredSet
 
   const best = new Map<string, ScoreQueryRow>();
   for (const row of rows) {
+    if (row.archived) continue; // an archived repo must never rank
     const current = best.get(row.repoId);
     if (!current) {
       best.set(row.repoId, row);
@@ -162,8 +190,25 @@ export function scoredSet(db: EcoDb, date?: string, now = new Date()): ScoredSet
   for (const row of best.values()) {
     const mapped = row.npmName !== null;
     const fromSnapshot = prevWeekly.get(row.repoId);
-    const weekly = row.npmWeekly ?? (mapped ? row.pkgWeekly : null);
-    const prev = fromSnapshot !== undefined ? fromSnapshot : mapped ? row.pkgPrev : null;
+    const snapshotWeekly = row.npmWeekly ?? (mapped ? row.pkgWeekly : null);
+    const snapshotPrev = fromSnapshot !== undefined ? fromSnapshot : mapped ? row.pkgPrev : null;
+    const pkg = bestPackage.get(row.repoId);
+    let weekly = snapshotWeekly;
+    let prev = snapshotPrev;
+    let packageStable: boolean | undefined;
+    let mappingSource: string | null | undefined;
+    if (pkg) {
+      weekly = pkg.weekly ?? snapshotWeekly;
+      mappingSource = pkg.mappingSource;
+      const previousPackage = prevByKey.get(`${row.repoId}\u0000${pkg.npmName}`);
+      if (previousPackage) {
+        prev = previousPackage.weekly ?? snapshotPrev;
+        packageStable = true;
+      } else {
+        prev = pkg.prev ?? snapshotPrev;
+        packageStable = false;
+      }
+    }
     inputs.push({
       repoId: row.repoId,
       segment: row.segment,
@@ -177,16 +222,19 @@ export function scoredSet(db: EcoDb, date?: string, now = new Date()): ScoredSet
       ci: row.ci === null ? null : row.ci !== 0,
       testsCount: row.testsCount,
       issueCloseHours: row.issueCloseHours,
+      ...(row.archived ? { archived: row.archived } : {}),
+      ...(packageStable !== undefined ? { packageStable } : {}),
+      ...(mappingSource !== undefined ? { mappingSource } : {}),
     });
   }
   return { date: target, previousDate: previous, scores: scoreRepos(inputs, { now }) };
 }
 
-export function topRows(db: EcoDb, options: { segment?: string | null; limit?: number; date?: string; includeInsufficient?: boolean } = {}): {
-  date: string | null;
-  rows: TopRow[];
-} {
-  const set = scoredSet(db, options.date);
+export function topRowsFromSet(
+  db: EcoDb,
+  set: ScoredSet,
+  options: { segment?: string | null; limit?: number; includeInsufficient?: boolean } = {},
+): { date: string | null; rows: TopRow[] } {
   const limit = Math.max(1, options.limit ?? 10);
   const selected = set.scores
     .filter((row) => (options.segment ? row.segment === options.segment : true))
@@ -195,6 +243,13 @@ export function topRows(db: EcoDb, options: { segment?: string | null; limit?: n
   const byId = descriptions(db, selected.map((row) => row.repoId));
   const rows = selected.map((row) => toTopRow(row, byId.get(row.repoId) ?? ''));
   return { date: set.date, rows };
+}
+
+export function topRows(db: EcoDb, options: { segment?: string | null; limit?: number; date?: string; includeInsufficient?: boolean } = {}): {
+  date: string | null;
+  rows: TopRow[];
+} {
+  return topRowsFromSet(db, scoredSet(db, options.date), options);
 }
 
 function toTopRow(row: ScoreResult, description: string): TopRow {
@@ -214,6 +269,9 @@ function toTopRow(row: ScoreResult, description: string): TopRow {
     releaseDownloads: row.releaseDownloads,
     stars: row.stars,
     description,
+    ...(row.packageStable !== undefined ? { packageStable: row.packageStable } : {}),
+    ...(row.mappingSource !== undefined ? { mappingSource: row.mappingSource } : {}),
+    ...(row.winsorized !== undefined ? { winsorized: row.winsorized } : {}),
   };
 }
 
@@ -333,6 +391,11 @@ export interface SqlResult {
 const TABLE_WHITELIST = new Set([
   'repos',
   'snapshots',
+  'latest_snapshots',
+  'snapshot_npm',
+  'snapshot_monthly',
+  'mapping_unmatched',
+  'mapping_ambiguous',
   'npm_packages',
   'repo_npm_map',
   'segment_overrides',
@@ -405,12 +468,13 @@ export interface SnapshotExportRow {
  * (segment confidence and both weeks of the npm range), so a JSONL dump can
  * rebuild the store without re-hitting the network. */
 export function snapshotExportRows(db: EcoDb, date: string): SnapshotExportRow[] {
+  const source = isMaterializedDate(db, date) ? 'latest_snapshots' : 'snapshots';
   const rows = db.raw
     .prepare(
       `SELECT s.repo_id AS repoId, s.stars, s.npm_weekly AS npmWeekly, s.release_downloads AS releaseDownloads,
               s.segment, s.segment_confidence AS segmentConfidence,
               SUM(p.range_week) AS npmRangeWeek, SUM(p.range_prev) AS npmRangePrev
-       FROM snapshots s
+       FROM ${source} s
        LEFT JOIN repo_npm_map m ON m.repo_id = s.repo_id
        LEFT JOIN npm_packages p ON p.name = m.npm_name
        WHERE s.scan_date = ?
@@ -425,15 +489,17 @@ export function snapshotExportRows(db: EcoDb, date: string): SnapshotExportRow[]
   }));
 }
 
-export function coverage(db: EcoDb): { repos: number; mapped: number; withWeekly: number; withReleases: number } {  const repo = db.raw.prepare('SELECT COUNT(*) AS n FROM repos').get() as { n: number } | undefined;
+export function coverage(db: EcoDb): { repos: number; mapped: number; withWeekly: number; withReleases: number } {
+  const repo = db.raw.prepare('SELECT COUNT(*) AS n FROM repos').get() as { n: number } | undefined;
   const mapped = db.raw.prepare('SELECT COUNT(DISTINCT repo_id) AS n FROM repo_npm_map').get() as { n: number } | undefined;
   const date = qualifiedLatestSnapshotDate(db);
   if (!date) return { repos: repo?.n ?? 0, mapped: mapped?.n ?? 0, withWeekly: 0, withReleases: 0 };
+  const source = isMaterializedDate(db, date) ? 'latest_snapshots' : 'snapshots';
   const row = db.raw
     .prepare(
       `SELECT SUM(CASE WHEN npm_weekly IS NOT NULL THEN 1 ELSE 0 END) AS weekly,
               SUM(CASE WHEN release_downloads IS NOT NULL THEN 1 ELSE 0 END) AS releases
-       FROM snapshots WHERE scan_date = ?`,
+       FROM ${source} WHERE scan_date = ?`,
     )
     .get(date) as { weekly: number | null; releases: number | null } | undefined;
   return { repos: repo?.n ?? 0, mapped: mapped?.n ?? 0, withWeekly: row?.weekly ?? 0, withReleases: row?.releases ?? 0 };

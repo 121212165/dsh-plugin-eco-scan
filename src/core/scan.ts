@@ -8,8 +8,8 @@ import type { EcoDb } from './db.ts';
 import { transaction } from './db.ts';
 import type { HttpClient } from './http.ts';
 import { HttpClient as HttpClientImpl } from './http.ts';
-import { fetchCorpus, enrichDetails, errorText, type CorpusResult } from './collectors/github.ts';
-import { fetchDownloadStats, searchPackages } from './collectors/npm.ts';
+import { fetchCorpus, enrichDetails, errorText, refreshReposByIds, type CorpusResult } from './collectors/github.ts';
+import { downloadWindows, fetchDownloadStats, searchPackages } from './collectors/npm.ts';
 import { fetchRecentReleaseBatch, fetchReleaseDownloads } from './collectors/releases.ts';
 import { buildMappingsIndexed, packageJsonMappings, parseAwesomeReadme, parseManualMapping, type MappingPair } from './mapping.ts';
 import { SegmentBook, applyOverride } from './segmentation.ts';
@@ -19,15 +19,20 @@ import {
   allMappings,
   allRepos,
   finishScan,
+  getEtag,
+  getRepo,
   latestOpenScan,
+  meta as readMeta,
   overrides as loadOverrides,
   pruneWeakHeuristics,
+  putEtag,
   putReleaseCache,
   recordScanError,
   recordScanStage,
   releaseCaches,
   releaseScanLock,
   renewScanLock,
+  replaceMappingCandidates,
   replaceMappings,
   startScan,
   updateScan,
@@ -35,8 +40,10 @@ import {
   upsertNpmPackage,
   upsertRepo,
   upsertRepoDetails,
+  writeLatestSnapshot,
   writeSegments,
-  writeSnapshot,
+  writeSnapshotIfChanged,
+  writeSnapshotNpm,
   writeSnapshotSegments,
   setMetaValue,
   type ScanStageRecord,
@@ -52,6 +59,16 @@ export interface ScanOptions {
   http?: HttpClient;
   log?: (message: string) => void;
   resume?: boolean;
+  /** `full` refreshes the whole corpus; `incremental` refreshes only repos
+   * pushed/created since `since` and discovers newly created ones. */
+  mode?: 'full' | 'incremental';
+  /** Look-back window for incremental mode (`1d`, `2w`, `2026-01-01`). */
+  since?: string;
+  /** Minimum age before a mapped package's download stats are fetched again.
+   * Defaults to 168h for incremental scans and 0 (always) for full scans. */
+  downloadTtlHours?: number;
+  /** TTL for the DB-backed npm search page cache; 0 disables it. */
+  searchCacheTtlHours?: number;
   maxRepos?: number;
   releaseBudget?: number;
   detailsTtlHours?: number;
@@ -73,6 +90,7 @@ export interface ScanReport {
   scanId: number;
   date: string;
   status: ScanStatus;
+  mode: 'full' | 'incremental';
   durationMs: number;
   resumed: boolean;
   repos: number;
@@ -90,7 +108,7 @@ export interface ScanReport {
   stages: ScanStageRecord[];
 }
 
-const STAGES = ['corpus', 'details', 'npm', 'releases', 'snapshot'] as const;
+const STAGES = ['corpus', 'refresh', 'details', 'npm', 'releases', 'snapshot'] as const;
 type Stage = (typeof STAGES)[number];
 
 interface ScanErrorMeta {
@@ -228,9 +246,25 @@ export async function runReleases(db: EcoDb, options: ReleaseRunOptions = {}): P
   return report;
 }
 
+/** Resolve a `--since` argument. Bare day/week counts are relative to `now`;
+ * a calendar date is anchored at UTC midnight; anything else is parsed as a
+ * date and rejected when invalid. */
+export function resolveSince(value: string | undefined, now: Date): string {
+  if (value === undefined) return new Date(now.getTime() - 86_400_000).toISOString();
+  const days = /^(\d+)d$/.exec(value);
+  if (days) return new Date(now.getTime() - Number(days[1]) * 86_400_000).toISOString();
+  const weeks = /^(\d+)w$/.exec(value);
+  if (weeks) return new Date(now.getTime() - Number(weeks[1]) * 7 * 86_400_000).toISOString();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return `${value}T00:00:00.000Z`;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) throw new Error(`invalid --since: ${value}`);
+  return parsed.toISOString();
+}
+
 export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<ScanReport> {
   const now = options.now ?? new Date();
   const date = todayUtc(now);
+  const mode = options.mode ?? 'full';
   const log = options.log ?? (() => {});
   const paths = ecoPaths(options.dataDir);
   ensureDefaultFiles(paths);
@@ -242,6 +276,7 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
     scanId: 0,
     date,
     status: 'failed',
+    mode,
     durationMs: Date.now() - startedAt,
     resumed,
     repos: 0,
@@ -308,11 +343,66 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
       }
     };
 
-    // ---- corpus -------------------------------------------------------------
+    // ---- corpus / incremental refresh --------------------------------------
     // Held in an object so the assignment inside the async stage is visible to
     // the report built further down.
     const corpusRef: { value: CorpusResult | null } = { value: null };
-    if (!done.has('corpus')) {
+    if (mode === 'incremental') {
+      if (!done.has('refresh')) {
+        let refreshed = 0;
+        await trackStage('refresh', () => refreshed, async () => {
+          try {
+            const sinceIso = resolveSince(options.since, now);
+            const sinceDate = sinceIso.slice(0, 10);
+            const limit = options.maxRepos ? ` LIMIT ${Math.max(0, Math.trunc(options.maxRepos))}` : '';
+            const candidates = db.raw
+              .prepare(
+                `SELECT id, node_id AS nodeId FROM repos
+                 WHERE archived = 0 AND (pushed_at >= ? OR created_at >= ?)
+                 ORDER BY stars DESC${limit}`,
+              )
+              .all(sinceIso, sinceDate) as { id: string; nodeId: string | null }[];
+            const withNode = candidates.filter((row): row is { id: string; nodeId: string } => Boolean(row.nodeId));
+            if (withNode.length) {
+              const refresh = await refreshReposByIds(
+                http,
+                withNode.map((row) => ({ id: row.id, nodeId: row.nodeId })),
+                { ...(options.token ? { token: options.token } : {}), log, detailBatchSize: 100 },
+              );
+              for (const facts of refresh.repos) upsertRepoDetails(db, facts, now.toISOString());
+              refreshed = refresh.repos.length;
+              for (const message of refresh.errors) fail('refresh', message);
+            }
+
+            // Incremental discovery: only repos created inside the window.
+            const discovery = await fetchCorpus(http, {
+              ...(options.token ? { token: options.token } : {}),
+              queries: [`created:>=${sinceDate}`],
+              maxRepos: Math.min(options.maxRepos ?? 500, 1000),
+              maxPagesPerQuery: 5,
+              ...(options.restPacingMs !== undefined ? { restPacingMs: options.restPacingMs } : {}),
+              log,
+            });
+            for (const facts of discovery.repos) upsertRepo(db, facts, now.toISOString());
+            for (const message of discovery.errors) {
+              const text = `discover: ${message}`;
+              errors.push(text);
+              recordScanError(db, scanId, 'refresh', text, now.toISOString(), inferErrorMeta(message));
+              log(text);
+            }
+            corpusRef.value = { repos: discovery.repos, complete: discovery.complete, via: discovery.via, errors: [] };
+            setMetaValue(db, 'last-incremental-at', now.toISOString());
+            setMetaValue(db, 'corpus-watermark', sinceDate);
+            markDone('refresh');
+            log(`refresh: ${refreshed} refreshed, ${discovery.repos.length} discovered since ${sinceDate}`);
+          } catch (error) {
+            fail('refresh', error);
+          }
+        });
+      } else {
+        log('refresh: skipped (resume checkpoint)');
+      }
+    } else if (!done.has('corpus')) {
       await trackStage('corpus', () => corpusRef.value?.repos.length ?? 0, async () => {
         try {
           const corpus = await fetchCorpus(http, {
@@ -346,6 +436,7 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
         scanId,
         date,
         status: 'failed',
+        mode,
         durationMs: Date.now() - startedAt,
         resumed: pending !== null,
         repos: 0,
@@ -421,7 +512,24 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
     if (!done.has('npm')) {
       await trackStage('npm', () => npmCount, async () => {
         try {
-          const search = await searchPackages(http, { log });
+          // Search pages are cached in the DB so an incremental run does not
+          // re-fetch identical keyword pages every day. TTL 0 disables it.
+          const searchCacheTtlHours = options.searchCacheTtlHours ?? 24;
+          const searchCacheTtlMs = searchCacheTtlHours * 3_600_000;
+          const searchCache =
+            searchCacheTtlMs > 0
+              ? {
+                  get(key: string): string | null {
+                    const entry = getEtag(db, key);
+                    if (!entry || entry.body === null) return null;
+                    return now.getTime() - Date.parse(entry.fetchedAt) <= searchCacheTtlMs ? entry.body : null;
+                  },
+                  put(key: string, body: string): void {
+                    putEtag(db, key, 'ttl', body, now.toISOString());
+                  },
+                }
+              : undefined;
+          const search = await searchPackages(http, { log, ...(searchCache ? { cache: searchCache } : {}) });
           for (const message of search.errors.slice(0, 20)) fail('npm', message);
           if (!search.packages.length) throw new Error('npm search returned no packages');
           const packages = search.packages;
@@ -451,19 +559,38 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
           unmatched = built.unmatched.length;
           ambiguous = built.ambiguous.length;
           setMetaValue(db, 'mapping-unmatched', String(built.unmatched.length));
-          setMetaValue(db, 'mapping-unmatched-list', JSON.stringify(built.unmatched));
-          setMetaValue(db, 'mapping-ambiguous', JSON.stringify(built.ambiguous));
+          replaceMappingCandidates(db, built.unmatched, built.ambiguous, now.toISOString());
+          setMetaValue(db, 'mapping-version', now.toISOString());
 
           // Only mapped packages feed a snapshot, so only those need downloads.
           const names = [...new Set(built.mapping.map((pair) => pair.npmName))];
           if (names.length) {
             const knownWeekly = new Map<string, number>();
             for (const pkg of packages) if (pkg.weekly !== null) knownWeekly.set(pkg.name, pkg.weekly);
-            const downloads = await fetchDownloadStats(http, names, { now, log, knownWeekly });
-            for (const message of downloads.errors.slice(0, 20)) fail('npm', message);
-            if (!downloads.stats.size) throw new Error(`no download stats for ${names.length} mapped packages`);
-            for (const stat of downloads.stats.values()) upsertNpmPackage(db, stat);
-            npmCount = downloads.stats.size;
+            const ttlHours = options.downloadTtlHours ?? (mode === 'incremental' ? 168 : 0);
+            let targets = names;
+            if (ttlHours > 0) {
+              const fetchedAt = new Map(
+                (db.raw.prepare('SELECT name, fetched_at FROM npm_packages').all() as { name: string; fetched_at: string }[]).map(
+                  (row) => [row.name, row.fetched_at],
+                ),
+              );
+              targets = names.filter((name) => {
+                const at = fetchedAt.get(name);
+                return at === undefined || now.getTime() - Date.parse(at) > ttlHours * 3_600_000;
+              });
+            }
+            if (!targets.length) {
+              // Everything is fresh: keep the stored count instead of calling
+              // the API for nothing.
+              npmCount = (db.raw.prepare('SELECT COUNT(*) AS n FROM npm_packages').get() as { n: number } | undefined)?.n ?? 0;
+            } else {
+              const downloads = await fetchDownloadStats(http, targets, { now, log, knownWeekly });
+              for (const message of downloads.errors.slice(0, 20)) fail('npm', message);
+              if (!downloads.stats.size) throw new Error(`no download stats for ${targets.length} mapped packages`);
+              for (const stat of downloads.stats.values()) upsertNpmPackage(db, stat);
+              npmCount = (db.raw.prepare('SELECT COUNT(*) AS n FROM npm_packages').get() as { n: number } | undefined)?.n ?? 0;
+            }
           }
           markDone('npm');
           log(`npm: ${packages.length} packages searched, ${names.length} mapped, ${npmCount} with downloads, ${built.mapping.length} mappings`);
@@ -515,19 +642,42 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
           const overrideMap = loadOverrides(db);
           const mappingRows = allMappings(db);
           const npmByName = new Map(
-            (db.raw.prepare('SELECT name, weekly_downloads FROM npm_packages').all() as unknown as { name: string; weekly_downloads: number }[]).map((row) => [
-              row.name,
-              row.weekly_downloads,
-            ]),
+            (
+              db.raw.prepare('SELECT name, weekly_downloads, range_prev FROM npm_packages').all() as unknown as {
+                name: string;
+                weekly_downloads: number;
+                range_prev: number | null;
+              }[]
+            ).map((row) => [row.name, { weekly: row.weekly_downloads, prev: row.range_prev }]),
           );
           const repos = allRepos(db);
           const weeklyByRepo = new Map<string, number>();
           for (const row of mappingRows) {
-            const weekly = npmByName.get(row.npmName);
-            if (weekly === undefined) continue;
-            weeklyByRepo.set(row.repoId, (weeklyByRepo.get(row.repoId) ?? 0) + weekly);
+            const stat = npmByName.get(row.npmName);
+            if (stat === undefined) continue;
+            weeklyByRepo.set(row.repoId, (weeklyByRepo.get(row.repoId) ?? 0) + stat.weekly);
           }
           const cacheByRepo = releaseCaches(db);
+          // Values already materialised, so a repo whose facts did not change
+          // does not get a second snapshot row on the next day. The newest date
+          // still advances in latest_snapshots and serves read paths.
+          const latestByRepo = new Map(
+            (
+              db.raw
+                .prepare('SELECT repo_id, stars, npm_weekly, release_downloads, segment, segment_confidence FROM latest_snapshots')
+                .all() as unknown as {
+                repo_id: string;
+                stars: number;
+                npm_weekly: number | null;
+                release_downloads: number | null;
+                segment: string;
+                segment_confidence: number | null;
+              }[]
+            ).map((row) => [row.repo_id, row]),
+          );
+          const packageRows = mappingRows.filter((row) => npmByName.has(row.npmName)).length;
+          const mappingVersion = readMeta(db, 'mapping-version') ?? date;
+          const windows = downloadWindows(now);
           const nowIso = now.toISOString();
           // One transaction for the whole day: 44.8k per-repo commits cost
           // minutes; losing a partially written day on crash is acceptable.
@@ -539,26 +689,51 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
               );
               const primary = labels[0] ?? { segment: 'other', confidence: 0, source: 'rules' as const };
               const cache = cacheByRepo.get(repo.id);
-              writeSnapshot(
-                db,
-                {
-                  repoId: repo.id,
-                  date,
-                  stars: repo.stars,
-                  npmWeekly: weeklyByRepo.get(repo.id) ?? null,
-                  releaseDownloads: cache?.downloads ?? null,
-                  segment: primary.segment,
-                  segmentConfidence: primary.confidence,
-                },
-                nowIso,
-              );
+              const snap = {
+                repoId: repo.id,
+                date,
+                stars: repo.stars,
+                npmWeekly: weeklyByRepo.get(repo.id) ?? null,
+                releaseDownloads: cache?.downloads ?? null,
+                segment: primary.segment,
+                segmentConfidence: primary.confidence,
+              };
+              const latest = latestByRepo.get(repo.id);
+              const unchanged =
+                latest !== undefined &&
+                latest.stars === snap.stars &&
+                latest.npm_weekly === snap.npmWeekly &&
+                latest.release_downloads === snap.releaseDownloads &&
+                latest.segment === snap.segment &&
+                latest.segment_confidence === snap.segmentConfidence;
+              const changed = unchanged ? false : writeSnapshotIfChanged(db, snap, nowIso);
+              writeLatestSnapshot(db, snap, nowIso);
+              // Labels are cheap relative to snapshots and the heatmap needs the
+              // full multi-label population for every historical date.
               writeSnapshotSegments(db, repo.id, date, labels);
               writeSegments(db, repo.id, labels, nowIso);
-              written++;
+              if (changed) written++;
+            }
+            // Per-package window snapshot keeps package identity across later
+            // mapping rebuilds; the version records which mapping produced it.
+            for (const row of mappingRows) {
+              const stat = npmByName.get(row.npmName);
+              if (!stat) continue;
+              writeSnapshotNpm(db, {
+                scanDate: date,
+                repoId: row.repoId,
+                npmName: row.npmName,
+                rangeStart: windows.week.start,
+                rangeEnd: windows.week.end,
+                weekly: stat.weekly,
+                prev: stat.prev,
+                mappingSource: row.source,
+                mappingVersion,
+              });
             }
           });
           markDone('snapshot');
-          log(`snapshot: ${written} repos at ${date}`);
+          log(`snapshot: ${written} changed, ${repos.length} materialized, ${packageRows} package rows at ${date}`);
         } catch (error) {
           fail('snapshot', error);
         }
@@ -576,6 +751,7 @@ export async function runScan(db: EcoDb, options: ScanOptions = {}): Promise<Sca
       scanId,
       date,
       status,
+      mode,
       durationMs,
       resumed: pending !== null,
       repos: repoRows.length,
@@ -603,6 +779,86 @@ function readIfPresent(path: string): string | null {
     return readFileSync(path, 'utf8');
   } catch {
     return null;
+  }
+}
+
+/** Options for the standalone incremental discovery task. */
+export interface DiscoverOptions {
+  token?: string;
+  now?: Date;
+  http?: HttpClient;
+  log?: (message: string) => void;
+  since?: string;
+  maxRepos?: number;
+  lockOwner?: string;
+  lockTtlMs?: number;
+}
+
+export interface DiscoverReport {
+  from: string;
+  to: string;
+  found: number;
+  added: number;
+  updated: number;
+  complete: boolean;
+  via: string;
+  errors: string[];
+}
+
+/** Standalone incremental discovery: search for repos created since the
+ * corpus watermark, upsert them, then advance the watermark. It runs under the
+ * same singleton scan lock as `runScan` so cron and the plugin cannot write at
+ * the same time. */
+export async function runDiscover(db: EcoDb, options: DiscoverOptions = {}): Promise<DiscoverReport> {
+  const now = options.now ?? new Date();
+  const log = options.log ?? (() => {});
+  const http = options.http ?? new HttpClientImpl();
+  const today = todayUtc(now);
+  const watermark = readMeta(db, 'corpus-watermark');
+  const sinceValue = options.since ?? (watermark ? `${watermark}T00:00:00.000Z` : undefined);
+  const fromIso = resolveSince(sinceValue, now);
+  const fromDate = fromIso.slice(0, 10);
+  const owner = options.lockOwner ?? `${process.pid}:${today}:${Math.random().toString(36).slice(2, 10)}`;
+  const report: DiscoverReport = {
+    from: fromIso,
+    to: today,
+    found: 0,
+    added: 0,
+    updated: 0,
+    complete: false,
+    via: 'none',
+    errors: [],
+  };
+
+  if (!acquireScanLock(db, owner, process.pid, now, options.lockTtlMs)) {
+    log('discover: another scan is running (lock held)');
+    report.errors.push('discover: another scan is running (lock held)');
+    return report;
+  }
+
+  try {
+    const corpus = await fetchCorpus(http, {
+      ...(options.token ? { token: options.token } : {}),
+      queries: [`created:>=${fromDate}`, `pushed:>=${fromDate}`],
+      maxRepos: options.maxRepos ?? 1200,
+      maxPagesPerQuery: 10,
+      log,
+    });
+    report.found = corpus.repos.length;
+    for (const facts of corpus.repos) {
+      if (getRepo(db, facts.id) === null) report.added++;
+      else report.updated++;
+      upsertRepo(db, facts, now.toISOString());
+    }
+    report.complete = corpus.complete;
+    report.via = corpus.via;
+    report.errors = corpus.errors;
+    setMetaValue(db, 'corpus-watermark', today);
+    setMetaValue(db, 'corpus-last-discover-at', now.toISOString());
+    log(`discover: +${report.added} new, ${report.updated} updated via ${report.via} (from ${fromDate})`);
+    return report;
+  } finally {
+    releaseScanLock(db, owner);
   }
 }
 

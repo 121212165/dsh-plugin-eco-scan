@@ -26,6 +26,9 @@ export interface ScoreInput {
     ci: boolean | null;
     testsCount: number | null;
     issueCloseHours: number | null;
+    archived?: boolean;
+    packageStable?: boolean;
+    mappingSource?: string | null;
 }
 export interface ScoreResult extends TopRow {
     components: {
@@ -36,7 +39,13 @@ export interface ScoreResult extends TopRow {
     };
     growthRate: number | null;
     smoothedGrowth: number | null;
+    packageStable?: boolean;
+    mappingSource?: string | null;
+    winsorized?: boolean;
 }
+/** Linear-interpolated percentile: p is a fraction in [0, 1], the result sits
+ * between order statistics (position = p × (n − 1)). Null for an empty input. */
+export declare function percentile(values: readonly number[], p: number): number | null;
 export declare function ageBucket(createdAt: string, now?: Date): 'new' | 'young' | 'established';
 /** Smoothed relative change. prev=0 still yields a finite, damped number:
  * 10 downloads from nothing is (10-0)/(0+20) = +0.5, not +∞. */

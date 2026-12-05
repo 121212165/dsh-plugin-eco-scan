@@ -18,8 +18,9 @@ import {
   ecoPaths,
   ensureDefaultFiles,
   evaluateAlerts,
+  getScanLock,
   health,
-  latestSnapshotDate,
+  lastScan,
   loadAlertRules,
   migrateV1,
   openDb,
@@ -29,6 +30,7 @@ import {
   readToken,
   renderCalibration,
   renderScanReport,
+  repoCount,
   runReleases,
   runScan,
   Scheduler,
@@ -61,6 +63,7 @@ export interface Config {
   schedule: string;
   scheduleAlerts: boolean;
   scheduleOnStart: boolean;
+  incremental: boolean;
 }
 
 export const Config = Schema.object({
@@ -78,6 +81,7 @@ export const Config = Schema.object({
   schedule: Schema.string().default('off'),
   scheduleAlerts: Schema.boolean().default(true),
   scheduleOnStart: Schema.boolean().default(true),
+  incremental: Schema.boolean().default(true),
 });
 
 const EXPORT_FORMATS: ExportFormat[] = ['json', 'jsonl', 'csv', 'md', 'html'];
@@ -155,7 +159,13 @@ export function apply(ctx: Context, configInput: Config): void {
 
   const scan = async (
     parsed: Parsed,
-    overrides: { resume?: boolean; skipReleases?: boolean; withReleases?: boolean } = {},
+    overrides: {
+      resume?: boolean;
+      skipReleases?: boolean;
+      withReleases?: boolean;
+      mode?: 'full' | 'incremental';
+      since?: string;
+    } = {},
   ): Promise<ScanReport> => {
     const opened = getDb();
     return runScan(opened.db, {
@@ -164,6 +174,8 @@ export function apply(ctx: Context, configInput: Config): void {
       resume: overrides.resume ?? (config.resume || isOn(parsed, 'resume')),
       skipReleases: overrides.skipReleases ?? isOn(parsed, 'skip-releases', 'no-releases'),
       withReleases: overrides.withReleases ?? isOn(parsed, 'with-releases'),
+      ...(overrides.mode !== undefined ? { mode: overrides.mode } : {}),
+      ...(overrides.since !== undefined ? { since: overrides.since } : {}),
       releaseBudget: config.releaseBudget,
       detailsTtlHours: config.detailsTtlHours,
       releaseTtlHours: config.releaseTtlHours,
@@ -190,7 +202,11 @@ export function apply(ctx: Context, configInput: Config): void {
     const startedAt = Date.now();
     try {
       const opened = getDb();
-      const report = await scan(parseInput(''));
+      const incremental = config.incremental && repoCount(opened.db) > 0;
+      const report = await scan(parseInput(''), {
+        mode: incremental ? 'incremental' : 'full',
+        ...(incremental ? { since: '1d' } : {}),
+      });
       log.info(`定时扫描（${reason}）：${report.status} · ${report.repos} 仓库 · ${(report.durationMs / 1000).toFixed(1)}s`);
       // Releases are their own task now; refresh the mapped repos after any
       // scan that actually ran (scanId 0 means the lock was busy), so coverage
@@ -240,11 +256,23 @@ export function apply(ctx: Context, configInput: Config): void {
       ctx.effect(() => () => scheduler.stop());
       log.info(`排程 ${describeSchedule(spec)} · 下次 ${first?.toISOString() ?? '—'}`);
       // dsh restarts often; a daily schedule that only fires at 03:30 would
-      // otherwise never run on a machine that is rebooted every morning.
+      // otherwise never run on a machine that is rebooted every morning. Check
+      // the cross-process lock and today's scan first so a restart cannot start
+      // a second writer while cron is already running.
       if (config.scheduleOnStart) {
         const today = new Date().toISOString().slice(0, 10);
-        const last = latestSnapshotDate(getDb().db);
-        if (!last || last < today) void scheduledRun('启动补扫');
+        const opened = getDb();
+        const lock = getScanLock(opened.db);
+        if (lock && Date.now() - Date.parse(lock.heartbeatAt) < 30 * 60_000) {
+          log.warn(`启动补扫跳过：另一个扫描仍在运行（${lock.owner}）`);
+        } else {
+          const last = lastScan(opened.db);
+          if (last && last.scanDate === today && last.status === 'ok') {
+            log.info('启动补扫跳过：今日扫描已完成');
+          } else {
+            void scheduledRun('启动补扫');
+          }
+        }
       }
     }
   } catch (error) {
@@ -552,5 +580,6 @@ function normalizeConfig(config: Config): Config {
     schedule: typeof config.schedule === 'string' && config.schedule.trim() ? config.schedule.trim() : 'off',
     scheduleAlerts: config.scheduleAlerts !== false,
     scheduleOnStart: config.scheduleOnStart !== false,
+    incremental: config.incremental !== false,
   };
 }

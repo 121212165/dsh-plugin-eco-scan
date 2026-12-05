@@ -80,6 +80,7 @@ function applyDefaults(config: Partial<Config>): Config {
     schedule: 'off',
     scheduleAlerts: true,
     scheduleOnStart: true,
+    incremental: true,
     ...config,
   };
 }
@@ -152,7 +153,7 @@ test('local commands answer without a network or a snapshot', async () => {
 
   const health = (await wired.command('eco-health').handler()) as { kind: string; text: string };
   assert.equal(health.kind, 'success');
-  assert.ok(health.text.includes('schema v3'), 'schema v3 adds package.json, node ids, scan stages and the scan lock');
+  assert.ok(health.text.includes('schema v4'), 'schema v4 adds latest snapshots, package-level npm windows and maintenance tables');
   assert.ok(health.text.includes('repos 0'));
 
   const diff = (await wired.command('eco-diff').handler({ rawInput: '' })) as { kind: string; text: string };

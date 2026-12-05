@@ -1,5 +1,5 @@
 import type { EcoDb } from './db.ts';
-import type { ErrorsByStage, HealthReport, MappingRow, NpmStat, RepoFacts, ScanRecord, ScanStatus, SegmentLabel, SnapshotRow, SnapshotWrite, StoredRepo } from './types.ts';
+import type { ErrorsByStage, HealthReport, MappingRow, NpmStat, RepoFacts, ScanRecord, ScanStatus, SegmentLabel, SnapshotNpmRow, SnapshotNpmWrite, SnapshotRow, SnapshotWrite, StoredRepo } from './types.ts';
 export declare function upsertRepo(db: EcoDb, facts: RepoFacts, now?: string): void;
 export declare function upsertRepoDetails(db: EcoDb, facts: RepoFacts, now?: string): void;
 export declare function getRepo(db: EcoDb, id: string): StoredRepo | null;
@@ -7,11 +7,50 @@ export declare function allRepos(db: EcoDb): StoredRepo[];
 export declare function repoIds(db: EcoDb): string[];
 export declare function repoCount(db: EcoDb): number;
 export declare function writeSnapshot(db: EcoDb, snapshot: SnapshotWrite, now?: string): void;
+/** Event-style write: a snapshot row is only touched when one of its measured
+ * columns actually changed, so unchanged repos cost a failed conflict check. */
+export declare function writeSnapshotIfChanged(db: EcoDb, snapshot: SnapshotWrite, now?: string): boolean;
+/** Materialised current value per repo; read paths use this instead of scanning
+ * every historical snapshot row. */
+export declare function writeLatestSnapshot(db: EcoDb, snapshot: SnapshotWrite, now?: string): void;
+export declare function materializedSnapshotDate(db: EcoDb): string | null;
+export declare function isMaterializedDate(db: EcoDb, date: string): boolean;
+export declare function latestSnapshotRows(db: EcoDb): SnapshotRow[];
+/** As-of read: every repo's most recent snapshot on or before `date`, so a day
+ * that only wrote changed repos still yields a complete population. The
+ * materialised date is served by its exact rows instead of the join. */
+export declare function snapshotsAsOf(db: EcoDb, date: string): SnapshotRow[];
 export declare function snapshotDates(db: EcoDb): string[];
 export declare function latestSnapshotDate(db: EcoDb): string | null;
 export declare function snapshotCount(db: EcoDb): number;
 export declare function snapshotsForDate(db: EcoDb, date: string): SnapshotRow[];
 export declare function previousSnapshotDate(db: EcoDb, date: string): string | null;
+/** Per-package window snapshot; keyed by scan date so historical package
+ * identity survives later mapping rebuilds. */
+export declare function writeSnapshotNpm(db: EcoDb, row: SnapshotNpmWrite): void;
+export declare function snapshotNpmRows(db: EcoDb, scanDate: string): SnapshotNpmRow[];
+/** Replaces the unmatched/ambiguous diagnostics wholesale, matching the shape
+ * the mapping stage computes each run. */
+export declare function replaceMappingCandidates(db: EcoDb, unmatched: readonly string[], ambiguous: readonly {
+    repoId: string;
+    candidates: readonly string[];
+}[], now?: string): void;
+export declare function mappingUnmatchedRows(db: EcoDb): string[];
+export declare function mappingAmbiguousRows(db: EcoDb): {
+    repoId: string;
+    candidates: string[];
+}[];
+export interface PruneSnapshotsResult {
+    deleted: number;
+    keptDates: string[];
+    months: number;
+}
+/** Keeps the newest snapshot dates, rolls up every remaining month into
+ * snapshot_monthly, and optionally compacts the file afterwards. */
+export declare function pruneSnapshots(db: EcoDb, options?: {
+    keepDates?: number;
+    vacuum?: boolean;
+}): PruneSnapshotsResult;
 /** Replaces a repo's labels without opening its own transaction so callers can
  * batch many repos into one commit. */
 export declare function writeSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now?: string): void;
@@ -66,6 +105,7 @@ export declare function putReleaseCache(db: EcoDb, repoId: string, downloads: nu
 export declare function getEtag(db: EcoDb, key: string): {
     etag: string;
     body: string | null;
+    fetchedAt: string;
 } | null;
 export declare function putEtag(db: EcoDb, key: string, etag: string, body: string | null, now?: string): void;
 export declare function recordAlert(db: EcoDb, ruleId: string, repoId: string, scanDate: string, payload: unknown, now?: string): boolean;

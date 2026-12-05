@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { lastSnapshotDates, repoSeries, segmentHeatmap } from '../../src/core/history.ts';
-import { writeSnapshot, writeSnapshotSegments } from '../../src/core/storage.ts';
+import { replaceSegments, writeLatestSnapshot, writeSnapshot, writeSnapshotSegments } from '../../src/core/storage.ts';
 import { seedRepo, tempDb } from './helpers.ts';
 
 function snapshot(db: ReturnType<typeof tempDb>['db'], repoId: string, date: string, weekly: number | null, segment = 'tools-devx'): void {
@@ -74,4 +74,49 @@ test('an empty database yields an empty heatmap', () => {
   assert.deepEqual(heatmap.dates, []);
   assert.deepEqual(heatmap.segments, []);
   assert.equal(heatmap.values.size, 0);
+});
+
+test('the materialised latest day fills series and heatmap from latest_snapshots', () => {
+  const { db } = tempDb();
+  seedRepo(db, 'alice/carried');
+  seedRepo(db, 'bob/other');
+  snapshot(db, 'alice/carried', '2026-10-01', 100);
+  snapshot(db, 'alice/carried', '2026-10-02', 110);
+  snapshot(db, 'bob/other', '2026-10-02', 20);
+  // Day three only rewrites bob; alice is carried forward in latest_snapshots.
+  snapshot(db, 'bob/other', '2026-10-03', 30);
+  writeLatestSnapshot(db, {
+    repoId: 'alice/carried',
+    date: '2026-10-03',
+    stars: 10,
+    npmWeekly: 110,
+    releaseDownloads: null,
+    segment: 'tools-devx',
+    segmentConfidence: 0.9,
+  });
+  writeLatestSnapshot(db, {
+    repoId: 'bob/other',
+    date: '2026-10-03',
+    stars: 10,
+    npmWeekly: 30,
+    releaseDownloads: null,
+    segment: 'memory-context',
+    segmentConfidence: 0.9,
+  });
+  replaceSegments(db, 'alice/carried', [{ segment: 'archive-export', confidence: 0.9, source: 'rules' }]);
+
+  const dates = lastSnapshotDates(db, 3);
+  assert.deepEqual(dates, ['2026-10-01', '2026-10-02', '2026-10-03']);
+  const series = repoSeries(db, ['alice/carried'], dates);
+  assert.deepEqual(series.get('alice/carried'), [
+    { date: '2026-10-01', stars: 10, weekly: 100 },
+    { date: '2026-10-02', stars: 10, weekly: 110 },
+    { date: '2026-10-03', stars: 10, weekly: 110 },
+  ]);
+
+  const heatmap = segmentHeatmap(db, { dates: 3 });
+  assert.deepEqual(heatmap.dates, ['2026-10-01', '2026-10-02', '2026-10-03']);
+  assert.equal(heatmap.totals.get('archive-export'), 110, 'the current label carries the carried-forward downloads');
+  assert.equal(heatmap.totals.get('memory-context'), 30);
+  assert.equal(heatmap.values.get('memory-context')?.[2], 30, 'the materialised day uses latest_snapshots values');
 });

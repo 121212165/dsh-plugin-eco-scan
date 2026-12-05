@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { openDb, schemaVersion, SCHEMA_VERSION, transaction } from '../../src/core/db.ts';
+import { migrate, openDb, schemaVersion, SCHEMA_VERSION, transaction } from '../../src/core/db.ts';
 import {
   acquireScanLock,
   allSegments,
@@ -37,14 +37,14 @@ test('fresh database applies the schema migrations once', () => {
   const { db, path } = tempDb();
   try {
     assert.equal(schemaVersion(db), SCHEMA_VERSION);
-    assert.equal(SCHEMA_VERSION, 3);
+    assert.equal(SCHEMA_VERSION, 4);
     assert.ok(path.endsWith('.db'));
     assert.deepEqual(
       db.raw
         .prepare('SELECT version FROM schema_migrations ORDER BY version')
         .all()
         .map((row) => (row as { version: number }).version),
-      [2, 3],
+      [2, 3, 4],
     );
     const tables = db.raw
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -60,6 +60,11 @@ test('fresh database applies the schema migrations once', () => {
       'alert_events',
       'scan_stages',
       'scan_lock',
+      'latest_snapshots',
+      'snapshot_npm',
+      'mapping_unmatched',
+      'mapping_ambiguous',
+      'snapshot_monthly',
     ]) {
       assert.ok(tables.includes(table), `${table} exists`);
     }
@@ -176,7 +181,7 @@ test('health reports counts and the last scan', () => {
   const { db, path } = tempDb();
   try {
     const report = health(db, path);
-    assert.equal(report.schemaVersion, 3);
+    assert.equal(report.schemaVersion, 4);
     assert.equal(report.repos, 0);
     assert.equal(report.lastScan, null);
   } finally {
@@ -378,6 +383,35 @@ test('recordScanError aggregates matching errors when metadata is present', () =
     assert.deepEqual({ ...rows[0] }, { message: 'circuit open', host: 'api.npmjs.org', status: 429, kind: 'http', occurrences: 2 });
     assert.equal(rows[1]?.occurrences, 1);
     assert.equal(rows[1]?.host, null);
+  } finally {
+    db.close();
+  }
+});
+
+test('v4 migration backfills latest_snapshots with the newest row per repo', () => {
+  const { db } = tempDb();
+  try {
+    seedRepo(db, 'o/newer');
+    seedRepo(db, 'o/older');
+    writeSnapshot(db, { repoId: 'o/newer', date: '2026-10-01', stars: 1, npmWeekly: null, releaseDownloads: null, segment: 'other', segmentConfidence: 0 });
+    writeSnapshot(db, { repoId: 'o/newer', date: '2026-10-02', stars: 5, npmWeekly: 50, releaseDownloads: null, segment: 'other', segmentConfidence: 0.5 });
+    writeSnapshot(db, { repoId: 'o/older', date: '2026-10-01', stars: 3, npmWeekly: 30, releaseDownloads: null, segment: 'other', segmentConfidence: 0 });
+    // Rebuild the pre-v4 shape so the migration's backfill branch runs again.
+    db.raw.exec(
+      'DROP TABLE latest_snapshots; DROP TABLE snapshot_npm; DROP TABLE mapping_unmatched; DROP TABLE mapping_ambiguous; DROP TABLE snapshot_monthly;',
+    );
+    db.raw.prepare('DELETE FROM schema_migrations WHERE version = 4').run();
+    assert.equal(migrate(db), 4);
+    const rows = db.raw
+      .prepare('SELECT repo_id, scan_date, stars, npm_weekly FROM latest_snapshots ORDER BY repo_id')
+      .all() as { repo_id: string; scan_date: string; stars: number; npm_weekly: number | null }[];
+    assert.deepEqual(
+      rows.map((row) => ({ ...row })),
+      [
+        { repo_id: 'o/newer', scan_date: '2026-10-02', stars: 5, npm_weekly: 50 },
+        { repo_id: 'o/older', scan_date: '2026-10-01', stars: 3, npm_weekly: 30 },
+      ],
+    );
   } finally {
     db.close();
   }
