@@ -1,5 +1,3 @@
-/** Persistence API over the v2 schema. Every write is an idempotent upsert so
- * a crashed scan can be resumed without duplicating rows. */
 import type { EcoDb } from './db.ts';
 import type { ErrorsByStage, HealthReport, MappingRow, NpmStat, RepoFacts, ScanRecord, ScanStatus, SegmentLabel, SnapshotRow, SnapshotWrite, StoredRepo } from './types.ts';
 export declare function upsertRepo(db: EcoDb, facts: RepoFacts, now?: string): void;
@@ -14,6 +12,9 @@ export declare function latestSnapshotDate(db: EcoDb): string | null;
 export declare function snapshotCount(db: EcoDb): number;
 export declare function snapshotsForDate(db: EcoDb, date: string): SnapshotRow[];
 export declare function previousSnapshotDate(db: EcoDb, date: string): string | null;
+/** Replaces a repo's labels without opening its own transaction so callers can
+ * batch many repos into one commit. */
+export declare function writeSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now?: string): void;
 export declare function replaceSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now?: string): void;
 export declare function segmentsForRepo(db: EcoDb, repoId: string): SegmentLabel[];
 export declare function allSegments(db: EcoDb): Map<string, SegmentLabel[]>;
@@ -38,15 +39,30 @@ export declare function updateScan(db: EcoDb, scanId: number, patch: {
     repoCount?: number;
 }): void;
 export declare function finishScan(db: EcoDb, scanId: number, status: ScanStatus, repoCount: number, durationMs: number, error: string | null): void;
-export declare function recordScanError(db: EcoDb, scanId: number, stage: string, message: string, now?: string): void;
+/** Errors are aggregated only when metadata is supplied: without a unique
+ * index over (scan, stage, message) a duplicate row is safer than failing the
+ * INSERT on databases that already contain legacy duplicates. */
+export declare function recordScanError(db: EcoDb, scanId: number, stage: string, message: string, now?: string, meta?: {
+    host?: string | null;
+    status?: number | null;
+    kind?: string | null;
+}): void;
 export declare function lastScan(db: EcoDb): ScanRecord | null;
 export declare function scanById(db: EcoDb, id: number): ScanRecord | null;
 export declare function getReleaseCache(db: EcoDb, repoId: string): {
     downloads: number | null;
     etag: string | null;
+    recentDownloads: number | null;
     fetchedAt: string;
 } | null;
-export declare function putReleaseCache(db: EcoDb, repoId: string, downloads: number | null, etag: string | null, now?: string): void;
+/** One query for the whole cache so the release stage does not SELECT per repo. */
+export declare function releaseCaches(db: EcoDb): Map<string, {
+    downloads: number | null;
+    etag: string | null;
+    recentDownloads: number | null;
+    fetchedAt: string;
+}>;
+export declare function putReleaseCache(db: EcoDb, repoId: string, downloads: number | null, etag: string | null, now?: string, recentDownloads?: number | null): void;
 export declare function getEtag(db: EcoDb, key: string): {
     etag: string;
     body: string | null;
@@ -65,5 +81,44 @@ export declare function writeSnapshotIfAbsent(db: EcoDb, snapshot: SnapshotWrite
  * registry rows are refreshed on every scan, heuristics are rebuilt from
  * scratch so a renamed package does not leave a stale pair behind. */
 export declare function replaceMappings(db: EcoDb, rows: readonly MappingRow[], sources: readonly MappingRow['source'][]): void;
+/** Non-destructive merge: keeps rows from sources that were not re-collected. */
+export declare function upsertMappings(db: EcoDb, rows: readonly MappingRow[]): void;
+/** Drops low-confidence heuristic guesses; authoritative sources are untouched. */
+export declare function pruneWeakHeuristics(db: EcoDb, floor?: number): number;
 export declare function latestOpenScan(db: EcoDb, scanDate: string): ScanRecord | null;
+export interface ScanLockInfo {
+    owner: string;
+    pid: number;
+    acquiredAt: string;
+    heartbeatAt: string;
+}
+/** Takes the singleton scan lock, steals it when the heartbeat is stale, and
+ * returns false instead of throwing when another process holds it. */
+export declare function acquireScanLock(db: EcoDb, owner: string, pid: number, now?: Date, ttlMs?: number): boolean;
+/** Extends the heartbeat for the current owner; false when the lock is gone or
+ * has already expired into another owner's hands. */
+export declare function renewScanLock(db: EcoDb, owner: string, now?: Date, ttlMs?: number): boolean;
+export declare function releaseScanLock(db: EcoDb, owner: string): void;
+export declare function getScanLock(db: EcoDb): ScanLockInfo | null;
+export interface ScanStageRecord {
+    stage: string;
+    startedAt: string;
+    durationMs: number;
+    requests: number;
+    items: number;
+    errors: number;
+    rateLimitRemaining: number | null;
+}
+export declare function recordScanStage(db: EcoDb, scanId: number, record: ScanStageRecord): void;
+export declare function scanStages(db: EcoDb, scanId: number): ScanStageRecord[];
+export interface HealthCheckResult {
+    ok: boolean;
+    problems: string[];
+}
+/** Read-only gate for `eco-core health --check`: never throws and never exits. */
+export declare function healthCheck(db: EcoDb, options?: {
+    now?: Date;
+    maxAgeHours?: number;
+    lockTtlMs?: number;
+}): HealthCheckResult;
 //# sourceMappingURL=storage.d.ts.map

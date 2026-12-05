@@ -9,12 +9,35 @@ import {
   fetchCorpusRest,
 } from '../../src/core/collectors/github.ts';
 import { fetchDownloadStats, searchPackages, weekGrowthFrom } from '../../src/core/collectors/npm.ts';
-import { fetchReleaseBatch, fetchReleaseDownloads } from '../../src/core/collectors/releases.ts';
+import { fetchRecentReleaseBatch, fetchReleaseBatch, fetchReleaseDownloads } from '../../src/core/collectors/releases.ts';
 import { HttpClient } from '../../src/core/http.ts';
+import type { RepoFacts } from '../../src/core/types.ts';
 import { bodyOf, githubNode, headerOf, response, scriptedFetch } from './fake-http.ts';
 
 function client(fetchImpl: typeof globalThis.fetch, retries = 0): HttpClient {
   return new HttpClient({ fetch: fetchImpl, retries, sleep: async () => {} });
+}
+
+function repoFacts(): RepoFacts {
+  return {
+    id: 'alice/eco',
+    description: 'a plugin',
+    stars: 10,
+    forks: 1,
+    openIssues: 0,
+    language: 'TypeScript',
+    license: 'MIT',
+    topics: ['dsh-plugin'],
+    createdAt: '2026-01-01T00:00:00Z',
+    pushedAt: '2026-10-01T00:00:00Z',
+    lastCommitAt: null,
+    contributors: null,
+    ci: null,
+    testsCount: null,
+    issueCloseHours: null,
+    archived: false,
+    nodeId: 'node-Alice/Eco',
+  };
 }
 
 test('GraphQL corpus paginates by cursor and dedupes across pages', async () => {
@@ -155,6 +178,111 @@ test('detail enrichment skips repos without node ids and reports batch errors', 
   const result = await enrichDetails(client(scripted.fetch), [withoutId], {});
   assert.equal(result.enriched, 0);
   assert.equal(scripted.calls.length, 0);
+});
+
+test('detail enrichment reads package.json name and repository url from the Blob', async () => {
+  const repo = repoFacts();
+  const scripted = scriptedFetch((_url, init) => {
+    const body = bodyOf(init);
+    assert.match(String(body.query), /EcoDetails/);
+    assert.match(String(body.query), /packageJson/);
+    return response({
+      data: {
+        nodes: [
+          githubNode('Alice/Eco', {
+            id: 'node-Alice/Eco',
+            packageJson: { text: '{"name":"@scope/pkg","repository":{"url":"https://github.com/Alice/Eco"}}' },
+          }),
+        ],
+      },
+    });
+  });
+  const result = await enrichDetails(client(scripted.fetch), [repo], { token: 'tok' });
+  assert.equal(result.enriched, 1);
+  assert.equal(repo.pkgName, '@scope/pkg');
+  assert.equal(repo.pkgRepository, 'https://github.com/Alice/Eco');
+});
+
+test('detail enrichment accepts a string repository and tolerates invalid JSON', async () => {
+  const withString = repoFacts();
+  const stringScripted = scriptedFetch(() =>
+    response({
+      data: {
+        nodes: [
+          githubNode('Alice/Eco', {
+            id: 'node-Alice/Eco',
+            packageJson: { text: '{"name":"plain-pkg","repository":"git+https://github.com/Alice/Eco.git"}' },
+          }),
+        ],
+      },
+    }),
+  );
+  await enrichDetails(client(stringScripted.fetch), [withString], { token: 'tok' });
+  assert.equal(withString.pkgName, 'plain-pkg');
+  assert.equal(withString.pkgRepository, 'git+https://github.com/Alice/Eco.git');
+
+  const withBroken = repoFacts();
+  const brokenScripted = scriptedFetch(() =>
+    response({
+      data: {
+        nodes: [githubNode('Alice/Eco', { id: 'node-Alice/Eco', packageJson: { text: '{not json' } })],
+      },
+    }),
+  );
+  await enrichDetails(client(brokenScripted.fetch), [withBroken], { token: 'tok' });
+  assert.equal(withBroken.pkgName, null);
+  assert.equal(withBroken.pkgRepository, null);
+});
+
+test('GraphQL release batch sums recent asset downloads and flags missing nodes', async () => {
+  const scripted = scriptedFetch((url, init) => {
+    assert.match(url, /\/graphql$/);
+    const body = bodyOf(init);
+    assert.match(String(body.query), /EcoReleases/);
+    const variables = body.variables as { batch: string[] };
+    assert.deepEqual(variables.batch, ['node-A', 'node-B']);
+    assert.equal(headerOf(init, 'Authorization'), 'Bearer tok');
+    return response({
+      data: {
+        nodes: [
+          {
+            id: 'node-A',
+            releases: {
+              nodes: [
+                { releaseAssets: { totalCount: 3, nodes: [{ downloadCount: 10 }, { downloadCount: 5 }] } },
+                { releaseAssets: { totalCount: 1, nodes: [{ downloadCount: 2 }] } },
+              ],
+            },
+          },
+          null,
+        ],
+      },
+    });
+  });
+  const entries = await fetchRecentReleaseBatch(
+    client(scripted.fetch),
+    [
+      { repoId: 'alice/eco', nodeId: 'node-A' },
+      { repoId: 'bob/gone', nodeId: 'node-B' },
+    ],
+    { token: 'tok' },
+  );
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0], { repoId: 'alice/eco', recentDownloads: 17, error: null });
+  assert.equal(entries[1]?.recentDownloads, null);
+  assert.ok(entries[1]?.error, 'a missing node is reported per repo');
+});
+
+test('GraphQL release batch records a failed batch without rejecting the call', async () => {
+  const scripted = scriptedFetch(() => response('graphql down', { status: 500 }));
+  const entries = await fetchRecentReleaseBatch(
+    client(scripted.fetch),
+    [{ repoId: 'alice/eco', nodeId: 'node-A' }],
+    { token: 'tok' },
+  );
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]?.recentDownloads, null);
+  assert.match(entries[0]?.error ?? '', /release batch 1/);
 });
 
 test('GraphQL failure falls back to the REST search', async () => {

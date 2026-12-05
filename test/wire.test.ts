@@ -152,7 +152,7 @@ test('local commands answer without a network or a snapshot', async () => {
 
   const health = (await wired.command('eco-health').handler()) as { kind: string; text: string };
   assert.equal(health.kind, 'success');
-  assert.ok(health.text.includes('schema v2'));
+  assert.ok(health.text.includes('schema v3'), 'schema v3 adds package.json, node ids, scan stages and the scan lock');
   assert.ok(health.text.includes('repos 0'));
 
   const diff = (await wired.command('eco-diff').handler({ rawInput: '' })) as { kind: string; text: string };

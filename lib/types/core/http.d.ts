@@ -1,7 +1,7 @@
 /** HTTP with the reliability envelope every collector shares: timeout, bounded
  * retries with exponential backoff (honouring Retry-After), ETag revalidation,
- * and a per-host circuit breaker so a dead source degrades instead of hanging
- * the whole scan. `fetch` and the clock are injectable for tests. */
+ * and a per-host+route circuit breaker so a dead source degrades instead of
+ * hanging the whole scan. `fetch` and the clock are injectable for tests. */
 export interface HttpResult {
     status: number;
     headers: Record<string, string>;
@@ -47,6 +47,9 @@ export declare class HttpError extends Error {
 export declare class CircuitOpenError extends Error {
     constructor(url: string);
 }
+/** Breaker namespace: host plus route, so a GraphQL outage cannot skip REST
+ * search/releases and an npm 429 cannot poison unrelated endpoints. */
+export declare function breakerKey(url: string): string;
 export declare class HttpClient {
     private readonly fetchImpl;
     private readonly userAgent;
@@ -60,8 +63,15 @@ export declare class HttpClient {
     private readonly sleep;
     private readonly onEvent;
     private readonly breakers;
+    private requestCount;
+    private rateLimitRemaining;
     constructor(options?: HttpClientOptions);
     circuitState(urlOrHost: string): 'closed' | 'open' | 'half-open';
+    requestStats(): {
+        requests: number;
+        rateLimitRemaining: number | null;
+    };
+    resetRequestStats(): void;
     private breaker;
     private stateOf;
     request(url: string, options?: RequestOptions): Promise<HttpResult>;

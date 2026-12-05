@@ -3,10 +3,13 @@ import { test } from 'node:test';
 
 import {
   buildMappings,
+  buildMappingsIndexed,
+  enforceOnePackageOneRepo,
   heuristicConfidence,
   levenshtein,
   normalizePackageStem,
   normalizeRepoStem,
+  packageJsonMappings,
   parseAwesomeReadme,
   parseManualMapping,
   primaryPackage,
@@ -14,6 +17,7 @@ import {
   repoFromRepositoryUrl,
   type MappingPair,
 } from '../../src/core/mapping.ts';
+import type { MappingRow } from '../../src/core/types.ts';
 import type { NpmPackageInfo } from '../../src/core/collectors/npm.ts';
 
 function pkg(name: string, repository: string | null = null): NpmPackageInfo {
@@ -157,4 +161,120 @@ test('primary package prefers confidence, then manual provenance', () => {
   ];
   assert.equal(primaryPackage(rows)?.npmName, 'manual');
   assert.equal(primaryPackage([]), null);
+});
+
+test('indexed mapping links an exact normalized stem at 0.85', () => {
+  const result = buildMappingsIndexed({
+    repoIds: ['Alice/DSH-Plugin-Telemetry-Kit'],
+    packages: [pkg('dsh-plugin-telemetry-kit')],
+  });
+  assert.deepEqual(result.mapping, [
+    { repoId: 'alice/dsh-plugin-telemetry-kit', npmName: 'dsh-plugin-telemetry-kit', confidence: 0.85, source: 'heuristic' },
+  ]);
+  assert.deepEqual(result.ambiguous, []);
+  assert.deepEqual(result.unmatched, []);
+});
+
+test('indexed mapping skips repos whose best candidates are tied', () => {
+  const result = buildMappingsIndexed({
+    repoIds: ['alice/cost-ledger'],
+    packages: [pkg('dsh-plugins-cost-ledger'), pkg('dsh-plugin-cost-ledger')],
+  });
+  assert.deepEqual(result.mapping, []);
+  assert.deepEqual(result.unmatched, ['alice/cost-ledger']);
+  assert.deepEqual(result.ambiguous, [
+    { repoId: 'alice/cost-ledger', candidates: ['dsh-plugin-cost-ledger', 'dsh-plugins-cost-ledger'] },
+  ]);
+});
+
+test('one package keeps a single repo by confidence, then stars, then id', () => {
+  const rows: MappingRow[] = [
+    { repoId: 'alice/tool', npmName: 'dsh-tool', confidence: 1, source: 'registry' },
+    { repoId: 'bob/tool', npmName: 'dsh-tool', confidence: 1, source: 'registry' },
+    { repoId: 'carol/tool', npmName: 'dsh-tool', confidence: 0.9, source: 'heuristic' },
+  ];
+  const stars = new Map([['alice/tool', 3], ['bob/tool', 42], ['carol/tool', 99]]);
+  assert.deepEqual(enforceOnePackageOneRepo(rows, stars), [rows[1]]);
+
+  const byConfidence = enforceOnePackageOneRepo([
+    { repoId: 'alice/tool', npmName: 'pkg', confidence: 1, source: 'registry' },
+    { repoId: 'bob/tool', npmName: 'pkg', confidence: 0.85, source: 'heuristic' },
+  ], new Map([['bob/tool', 1000]]));
+  assert.deepEqual(byConfidence, [
+    { repoId: 'alice/tool', npmName: 'pkg', confidence: 1, source: 'registry' },
+  ]);
+});
+
+test('manual rows are an explicit one-package-many-repos exception', () => {
+  const rows: MappingRow[] = [
+    { repoId: 'alice/tool', npmName: 'dsh-tool', confidence: 1, source: 'manual' },
+    { repoId: 'bob/tool', npmName: 'dsh-tool', confidence: 0.95, source: 'awesome' },
+    { repoId: 'carol/tool', npmName: 'dsh-tool', confidence: 1, source: 'manual' },
+  ];
+  assert.deepEqual(enforceOnePackageOneRepo(rows), [rows[0], rows[2]]);
+});
+
+test('existing mappings seed coverage and weak heuristics are trimmed', () => {
+  const result = buildMappingsIndexed({
+    repoIds: ['alice/tool', 'bob/tool', 'carol/tool'],
+    packages: [],
+    existing: [
+      { repoId: 'alice/tool', npmName: 'tool', confidence: 0.6, source: 'heuristic' },
+      { repoId: 'bob/tool', npmName: 'tool-b', confidence: 0.85, source: 'heuristic' },
+      { repoId: 'carol/tool', npmName: 'tool-c', confidence: 1, source: 'registry' },
+    ],
+  });
+  assert.deepEqual(result.mapping.map((row) => `${row.repoId}=>${row.npmName}:${row.source}`), [
+    'bob/tool=>tool-b:heuristic',
+    'carol/tool=>tool-c:registry',
+  ]);
+  assert.deepEqual(result.unmatched, ['alice/tool']);
+});
+
+test('indexed build trims duplicate package claims by stars and reports uncovered repos', () => {
+  const result = buildMappingsIndexed({
+    repoIds: ['alice/tool', 'bob/tool', 'carol/other'],
+    packages: [],
+    existing: [
+      { repoId: 'alice/tool', npmName: 'dsh-tool', confidence: 1, source: 'registry' },
+      { repoId: 'bob/tool', npmName: 'dsh-tool', confidence: 1, source: 'registry' },
+      { repoId: 'carol/other', npmName: 'legacy', confidence: 0.3, source: 'heuristic' },
+    ],
+    repoStars: new Map([['alice/tool', 1], ['bob/tool', 5]]),
+  });
+  assert.deepEqual(result.mapping, [
+    { repoId: 'bob/tool', npmName: 'dsh-tool', confidence: 1, source: 'registry' },
+  ]);
+  assert.deepEqual(result.unmatched, ['alice/tool', 'carol/other']);
+});
+
+test('packageJsonMappings only accepts hints whose repository points back at the repo', () => {
+  const pairs = packageJsonMappings([
+    { id: 'Alice/Tool', pkgName: 'dsh-plugin-tool', pkgRepository: 'git+https://github.com/alice/tool.git' },
+    { id: 'bob/tool', pkgName: 'dsh-plugin-tool-b', pkgRepository: 'https://github.com/alice/tool' },
+    { id: 'carol/pkg', pkgName: 'dsh-plugin-pkg', pkgRepository: 'https://gitlab.com/carol/pkg' },
+    { id: 'dave/pkg', pkgName: '', pkgRepository: 'https://github.com/dave/pkg' },
+    { id: 'erin/pkg', pkgName: 'dsh-plugin-pkg', pkgRepository: null },
+    { id: 'frank/pkg', pkgName: 'dsh-plugin-pkg' },
+  ]);
+  assert.deepEqual(pairs, [
+    { repoId: 'alice/tool', npmName: 'dsh-plugin-tool', confidence: 1, source: 'registry' },
+  ]);
+});
+
+test('generic package names never produce heuristic mappings', () => {
+  const result = buildMappingsIndexed({
+    repoIds: ['alice/dsh-plugin', 'bob/dsh-plugins'],
+    packages: [pkg('dsh'), pkg('plugin'), pkg('plugins'), pkg('dsh-plugin'), pkg('dsh-plugins')],
+  });
+  assert.deepEqual(result.mapping, []);
+  assert.deepEqual(result.unmatched, ['alice/dsh-plugin', 'bob/dsh-plugins']);
+  assert.deepEqual(result.ambiguous, []);
+});
+
+test('a large unrelated package set produces no heuristic mappings', () => {
+  const packages = Array.from({ length: 600 }, (_value, index) => pkg(`unrelated-zzz-package-${index}`));
+  const result = buildMappingsIndexed({ repoIds: ['alice/tool'], packages });
+  assert.deepEqual(result.mapping, []);
+  assert.deepEqual(result.unmatched, ['alice/tool']);
 });

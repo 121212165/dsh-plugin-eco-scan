@@ -29,6 +29,7 @@ import {
   readToken,
   renderCalibration,
   renderScanReport,
+  runReleases,
   runScan,
   Scheduler,
   scoredSet,
@@ -70,9 +71,9 @@ export const Config = Schema.object({
   ecoVersion: Schema.string().default('v2'),
   autoMigrate: Schema.boolean().default(true),
   resume: Schema.boolean().default(false),
-  releaseBudget: Schema.natural().default(250),
-  detailsTtlHours: Schema.natural().default(6),
-  releaseTtlHours: Schema.natural().default(24),
+  releaseBudget: Schema.natural().default(2000),
+  detailsTtlHours: Schema.natural().default(168),
+  releaseTtlHours: Schema.natural().default(168),
   alertsWebhook: Schema.string(),
   schedule: Schema.string().default('off'),
   scheduleAlerts: Schema.boolean().default(true),
@@ -152,13 +153,17 @@ export function apply(ctx: Context, configInput: Config): void {
     db = null;
   });
 
-  const scan = async (parsed: Parsed, overrides: { resume?: boolean; skipReleases?: boolean } = {}): Promise<ScanReport> => {
+  const scan = async (
+    parsed: Parsed,
+    overrides: { resume?: boolean; skipReleases?: boolean; withReleases?: boolean } = {},
+  ): Promise<ScanReport> => {
     const opened = getDb();
     return runScan(opened.db, {
       ...(config.dataDir ? { dataDir: config.dataDir } : {}),
       ...(readToken(config.tokenEnv) ? { token: readToken(config.tokenEnv) } : {}),
       resume: overrides.resume ?? (config.resume || isOn(parsed, 'resume')),
       skipReleases: overrides.skipReleases ?? isOn(parsed, 'skip-releases', 'no-releases'),
+      withReleases: overrides.withReleases ?? isOn(parsed, 'with-releases'),
       releaseBudget: config.releaseBudget,
       detailsTtlHours: config.detailsTtlHours,
       releaseTtlHours: config.releaseTtlHours,
@@ -187,6 +192,24 @@ export function apply(ctx: Context, configInput: Config): void {
       const opened = getDb();
       const report = await scan(parseInput(''));
       log.info(`定时扫描（${reason}）：${report.status} · ${report.repos} 仓库 · ${(report.durationMs / 1000).toFixed(1)}s`);
+      // Releases are their own task now; refresh the mapped repos after any
+      // scan that actually ran (scanId 0 means the lock was busy), so coverage
+      // still grows without blocking the main pipeline.
+      if (report.scanId > 0) {
+        try {
+          const token = readToken(config.tokenEnv);
+          const releases = await runReleases(opened.db, {
+            ...(token ? { token } : {}),
+            scope: 'mapped',
+            budget: config.releaseBudget,
+            ttlHours: config.releaseTtlHours,
+            log: (message) => log.info(message),
+          });
+          log.info(`定时 releases：${releases.refreshed}/${releases.candidates} 刷新 · ${releases.failed} 失败 · via ${releases.via}`);
+        } catch (error) {
+          log.warn(`定时 releases 异常：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       if (config.scheduleAlerts) {
         const run = evaluateAlerts(opened.db, loadAlertRules(opened.paths.alertsPath));
         for (const event of run.fired) log.info(`告警 ${event.message}`);
@@ -230,8 +253,8 @@ export function apply(ctx: Context, configInput: Config): void {
 
   ctx.commands.register({
     name: 'eco-scan',
-    description: '扫描 dsh 插件生态（GitHub 语料 + npm 下载 + release 资产），写入 SQLite 情报库并输出赛道与评分 Top。可选 --resume / --skip-releases / --segment <id>',
-    input: { hint: '[--resume] [--skip-releases] [--segment cost-budget]' },
+    description: '扫描 dsh 插件生态（GitHub 语料 + npm 下载），写入 SQLite 情报库并输出赛道与评分 Top。可选 --resume / --with-releases / --skip-releases / --segment <id>',
+    input: { hint: '[--resume] [--with-releases] [--skip-releases] [--segment cost-budget]' },
     handler: async ({ rawInput }: { rawInput?: string }) => {
       const parsed = parseInput(String(rawInput ?? ''));
       try {
@@ -398,6 +421,7 @@ export function apply(ctx: Context, configInput: Config): void {
         segment: { type: 'string', description: '可选，只输出某个赛道' },
         resume: { type: 'boolean', description: '可选，从上次中断的检查点续扫' },
         skipReleases: { type: 'boolean', description: '可选，跳过 release 资产统计（更快）' },
+        withReleases: { type: 'boolean', description: '可选，在主扫描中执行 release 资产统计（默认关闭，建议用独立 releases 任务）' },
       },
       output: {
         schema: { type: 'string' } as const,
@@ -414,8 +438,12 @@ export function apply(ctx: Context, configInput: Config): void {
         kind: 'fetch' as const,
         rawInput: String(value),
       }),
-      async execute(args: { segment?: string; resume?: boolean; skipReleases?: boolean }) {
-        const report = await scan(parseInput(''), { ...(args.resume !== undefined ? { resume: args.resume } : {}), ...(args.skipReleases !== undefined ? { skipReleases: args.skipReleases } : {}) });
+      async execute(args: { segment?: string; resume?: boolean; skipReleases?: boolean; withReleases?: boolean }) {
+        const report = await scan(parseInput(''), {
+          ...(args.resume !== undefined ? { resume: args.resume } : {}),
+          ...(args.skipReleases !== undefined ? { skipReleases: args.skipReleases } : {}),
+          ...(args.withReleases !== undefined ? { withReleases: args.withReleases } : {}),
+        });
         const opened = getDb();
         const payload = {
           v: 2,
@@ -517,9 +545,9 @@ function normalizeConfig(config: Config): Config {
     ecoVersion: config.ecoVersion === 'v1' ? 'v1' : 'v2',
     autoMigrate: config.autoMigrate !== false,
     resume: config.resume === true,
-    releaseBudget: Number.isFinite(config.releaseBudget) ? config.releaseBudget : 250,
-    detailsTtlHours: Number.isFinite(config.detailsTtlHours) ? config.detailsTtlHours : 6,
-    releaseTtlHours: Number.isFinite(config.releaseTtlHours) ? config.releaseTtlHours : 24,
+    releaseBudget: Number.isFinite(config.releaseBudget) ? config.releaseBudget : 2000,
+    detailsTtlHours: Number.isFinite(config.detailsTtlHours) ? config.detailsTtlHours : 168,
+    releaseTtlHours: Number.isFinite(config.releaseTtlHours) ? config.releaseTtlHours : 168,
     topGrowth: Number.isFinite(config.topGrowth) ? config.topGrowth : 15,
     schedule: typeof config.schedule === 'string' && config.schedule.trim() ? config.schedule.trim() : 'off',
     scheduleAlerts: config.scheduleAlerts !== false,

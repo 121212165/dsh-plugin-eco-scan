@@ -2,7 +2,7 @@
  * from the snapshots table, so scores are recomputable and auditable rather
  * than being opaque numbers written by a previous run. */
 import type { EcoDb } from './db.ts';
-import { allSegments, latestSnapshotDate, previousSnapshotDate, snapshotsForDate } from './storage.ts';
+import { allSegments, previousSnapshotDate, snapshotDates, snapshotsForDate } from './storage.ts';
 import type { DiffRow, OverviewRow, StoredRepo, TopRow } from './types.ts';
 import { round } from './util.ts';
 import { scoreRepos, type ScoreInput, type ScoreResult } from './scoring.ts';
@@ -65,8 +65,61 @@ function descriptions(db: EcoDb, ids: readonly string[]): Map<string, string> {
   return out;
 }
 
+interface ScanGateRow {
+  status: string;
+  repo_count: number;
+  checkpoint: string;
+}
+
+function checkpointDone(checkpoint: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(checkpoint);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const done = (parsed as Record<string, unknown>).done;
+      if (Array.isArray(done)) return done.filter((item): item is string => typeof item === 'string');
+    }
+  } catch {
+    // legacy/non-JSON checkpoint: treat as unknown
+  }
+  return [];
+}
+
+/** Newest snapshot date that is safe to read. A date with no scans row is
+ * legacy seed data (adopt it); a date with an `ok` scan is complete; otherwise
+ * it is only accepted when an interrupted scan checkpointed the snapshot stage
+ * and still wrote at least 90% of the previous day's rows. */
+export function qualifiedLatestSnapshotDate(db: EcoDb): string | null {
+  const dates = snapshotDates(db).reverse();
+  if (!dates.length) return null;
+  for (let index = 0; index < dates.length; index++) {
+    const date = dates[index]!;
+    const scans = db.raw
+      .prepare('SELECT status, repo_count, checkpoint FROM scans WHERE scan_date = ?')
+      .all(date) as unknown as ScanGateRow[];
+    if (!scans.length) return date;
+    if (scans.some((scan) => scan.status === 'ok')) return date;
+    const previousDate = dates[index + 1];
+    let previousCount: number | null = null;
+    if (previousDate) {
+      const row = db.raw.prepare('SELECT COUNT(*) AS n FROM snapshots WHERE scan_date = ?').get(previousDate) as
+        | { n: number }
+        | undefined;
+      previousCount = row?.n ?? 0;
+    }
+    const qualified = scans.some((scan) => {
+      const done = checkpointDone(scan.checkpoint);
+      // A snapshot written by a scan whose npm stage never completed carries
+      // stale download counts; it must not become the board's default day.
+      if (!done.includes('snapshot') || !done.includes('npm')) return false;
+      return previousCount === null || scan.repo_count >= previousCount * 0.9;
+    });
+    if (qualified) return date;
+  }
+  return dates[0]!;
+}
+
 export function scoredSet(db: EcoDb, date?: string, now = new Date()): ScoredSet {
-  const target = date ?? latestSnapshotDate(db);
+  const target = date ?? qualifiedLatestSnapshotDate(db);
   if (!target) return { date: null, previousDate: null, scores: [] };
   const previous = previousSnapshotDate(db, target);
   const prevWeekly = new Map<string, number | null>();
@@ -169,7 +222,7 @@ export function diffRows(db: EcoDb, toDate?: string, fromDate?: string): {
   to: string | null;
   rows: DiffRow[];
 } {
-  const to = toDate ?? latestSnapshotDate(db);
+  const to = toDate ?? qualifiedLatestSnapshotDate(db);
   if (!to) return { from: null, to: null, rows: [] };
   const from = fromDate ?? previousSnapshotDate(db, to);
   const toSnaps = snapshotsForDate(db, to);
@@ -199,7 +252,7 @@ export function diffRows(db: EcoDb, toDate?: string, fromDate?: string): {
 }
 
  export function overview(db: EcoDb, date?: string): { date: string | null; rows: OverviewRow[]; totalRepos: number; mapped: number } {
-  const target = date ?? latestSnapshotDate(db);
+  const target = date ?? qualifiedLatestSnapshotDate(db);
   if (!target) return { date: null, rows: [], totalRepos: 0, mapped: 0 };
   const snaps = snapshotsForDate(db, target);
   const labels = allSegments(db);
@@ -265,6 +318,8 @@ export function unmatchedRepos(db: EcoDb): StoredRepo[] {
     issueCloseHours: (row.issue_close_hours as number | null) ?? null,
     archived: Number(row.archived) !== 0,
     detailsFetchedAt: (row.details_fetched_at as string | null) ?? null,
+    pkgName: (row.pkg_name as string | null) ?? null,
+    pkgRepository: (row.pkg_repo as string | null) ?? null,
     updatedAt: String(row.updated_at ?? ''),
   }));
 }
@@ -372,7 +427,7 @@ export function snapshotExportRows(db: EcoDb, date: string): SnapshotExportRow[]
 
 export function coverage(db: EcoDb): { repos: number; mapped: number; withWeekly: number; withReleases: number } {  const repo = db.raw.prepare('SELECT COUNT(*) AS n FROM repos').get() as { n: number } | undefined;
   const mapped = db.raw.prepare('SELECT COUNT(DISTINCT repo_id) AS n FROM repo_npm_map').get() as { n: number } | undefined;
-  const date = latestSnapshotDate(db);
+  const date = qualifiedLatestSnapshotDate(db);
   if (!date) return { repos: repo?.n ?? 0, mapped: mapped?.n ?? 0, withWeekly: 0, withReleases: 0 };
   const row = db.raw
     .prepare(

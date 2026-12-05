@@ -24,11 +24,17 @@ export interface RepoFacts {
   archived: boolean;
   /** GraphQL node id, used to batch detail lookups within a scan */
   nodeId?: string;
+  /** package.json `name` read from HEAD; null when absent or unparseable */
+  pkgName?: string | null;
+  /** package.json `repository` URL read from HEAD; null when absent or unparseable */
+  pkgRepository?: string | null;
 }
 
 export interface StoredRepo extends RepoFacts {
   detailsFetchedAt: string | null;
   updatedAt: string;
+  pkgName: string | null;
+  pkgRepository: string | null;
 }
 
 export interface SnapshotWrite {

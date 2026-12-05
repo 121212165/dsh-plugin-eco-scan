@@ -9,6 +9,11 @@ export interface ScoredSet {
     previousDate: string | null;
     scores: ScoreResult[];
 }
+/** Newest snapshot date that is safe to read. A date with no scans row is
+ * legacy seed data (adopt it); a date with an `ok` scan is complete; otherwise
+ * it is only accepted when an interrupted scan checkpointed the snapshot stage
+ * and still wrote at least 90% of the previous day's rows. */
+export declare function qualifiedLatestSnapshotDate(db: EcoDb): string | null;
 export declare function scoredSet(db: EcoDb, date?: string, now?: Date): ScoredSet;
 export declare function topRows(db: EcoDb, options?: {
     segment?: string | null;

@@ -4,13 +4,13 @@
 import { parseArgs } from 'node:util';
 import { ecoPaths, ensureDefaultFiles } from './core/defaults.ts';
 import { openDb } from './core/db.ts';
-import { runScan, renderScanReport } from './core/scan.ts';
+import { runScan, runReleases, renderScanReport } from './core/scan.ts';
 import { diffRows, queryReadOnly, topRows, unmatchedRepos } from './core/queries.ts';
 import { buildExport, buildPanel, type ExportFormat } from './core/exporters.ts';
 import { calibrate, renderCalibration } from './core/calibrate.ts';
 import { evaluateAlerts, loadAlertRules, deliverWebhook } from './core/alerts.ts';
 import { migrateV1 } from './core/migrate.ts';
-import { health } from './core/storage.ts';
+import { getScanLock, health, healthCheck } from './core/storage.ts';
 import { readToken } from './core/http.ts';
 import { expandHome } from './core/util.ts';
 
@@ -19,14 +19,15 @@ const FORMATS: ExportFormat[] = ['json', 'jsonl', 'csv', 'md', 'html'];
 function usage(): string {
   return `eco-core — dsh 插件生态情报库
 
-  eco-core scan [--resume] [--skip-releases] [--max-repos N] [--release-budget N]
+  eco-core scan [--resume] [--skip-releases] [--with-releases] [--max-repos N] [--release-budget N]
+  eco-core releases [--scope mapped|all] [--batch N] [--release-budget N] [--release-ttl-hours N]
   eco-core diff [--from YYYY-MM-DD] [--to YYYY-MM-DD]
   eco-core top [--segment S] [--limit N] [--date YYYY-MM-DD]
   eco-core export --format ${FORMATS.join('|')} [--date D] [--limit N] [--out]
   eco-core panel [--date D] [--limit N]        # 写入 <dataDir>/exports/panel.html
   eco-core calibrate [--from D] [--to D] [--k N]
   eco-core alerts [--dry-run] [--webhook URL]
-  eco-core health
+  eco-core health [--check]
   eco-core mapping --unmatched
   eco-core migrate [--from <v1-dir>] [--force]
   eco-core sql "<SELECT ...>" [--limit N]
@@ -74,8 +75,13 @@ async function main(argv: string[]): Promise<number> {
       'data-dir': { type: 'string' },
       resume: { type: 'boolean', default: false },
       'skip-releases': { type: 'boolean', default: false },
+      'with-releases': { type: 'boolean', default: false },
       'max-repos': { type: 'string' },
       'release-budget': { type: 'string' },
+      'release-ttl-hours': { type: 'string' },
+      scope: { type: 'string' },
+      batch: { type: 'string' },
+      check: { type: 'boolean', default: false },
       from: { type: 'string' },
       to: { type: 'string' },
       date: { type: 'string' },
@@ -111,12 +117,47 @@ async function main(argv: string[]): Promise<number> {
           ...(token ? { token } : {}),
           resume: flag(values, 'resume'),
           skipReleases: flag(values, 'skip-releases'),
+          withReleases: flag(values, 'with-releases'),
           ...(maxRepos !== undefined ? { maxRepos } : {}),
           ...(releaseBudget !== undefined ? { releaseBudget } : {}),
           log: json ? () => {} : (message) => process.stderr.write(`[scan] ${message}\n`),
         });
         emit(json ? report : renderScanReport(report), json);
         return report.status === 'failed' ? 1 : 0;
+      } finally {
+        db.close();
+      }
+    }
+    case 'releases': {
+      const db = openDb(paths.dbPath);
+      try {
+        const lock = getScanLock(db);
+        if (lock && Date.now() - Date.parse(lock.heartbeatAt) < 30 * 60_000) {
+          const message = `releases: another scan is running (lock held by ${lock.owner})`;
+          emit(message, json);
+          return 1;
+        }
+        const scope = str(values, 'scope') === 'all' ? 'all' : 'mapped';
+        const batchSize = num(values, 'batch');
+        const ttlHours = num(values, 'release-ttl-hours');
+        const report = await runReleases(db, {
+          ...(token ? { token } : {}),
+          scope,
+          ...(batchSize !== undefined ? { batchSize } : {}),
+          ...(releaseBudget !== undefined ? { budget: releaseBudget } : {}),
+          ...(ttlHours !== undefined ? { ttlHours } : {}),
+          log: json ? () => {} : (message) => process.stderr.write(`[releases] ${message}\n`),
+        });
+        if (json) {
+          emit(report, true);
+          return 0;
+        }
+        const lines = [
+          `releases scope=${report.scope} · 候选 ${report.candidates} · 刷新 ${report.refreshed} · 失败 ${report.failed} · via ${report.via}`,
+        ];
+        for (const error of report.errors.slice(0, 20)) lines.push(`  ! ${error.slice(0, 160)}`);
+        emit(lines.join('\n'), false);
+        return 0;
       } finally {
         db.close();
       }
@@ -230,6 +271,17 @@ async function main(argv: string[]): Promise<number> {
     case 'health': {
       const db = openDb(paths.dbPath);
       try {
+        if (flag(values, 'check')) {
+          const check = healthCheck(db);
+          if (json) {
+            emit(check, true);
+            return check.ok ? 0 : 1;
+          }
+          const lines = [check.ok ? 'health: ok' : `health: ${check.problems.length} 个问题`];
+          for (const problem of check.problems) lines.push(`  ! ${problem}`);
+          emit(lines.join('\n'), false);
+          return check.ok ? 0 : 1;
+        }
         const report = health(db, paths.dbPath);
         if (json) {
           emit(report, true);

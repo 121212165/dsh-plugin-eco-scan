@@ -177,11 +177,72 @@ test('the breaker is per host: a dead GitHub must not skip npm', async () => {
   });
 
   await assert.rejects(http.request('https://api.github.com/search/repositories'));
-  assert.equal(http.circuitState('https://api.github.com'), 'open');
+  assert.equal(http.circuitState('api.github.com'), 'open', 'the bare host aggregates an open route');
+  assert.equal(http.circuitState('https://api.github.com/search/repositories'), 'open');
   const { data } = await http.json<{ ok: boolean }>('https://registry.npmjs.org/-/v1/search');
   assert.deepEqual(data, { ok: true }, 'npm is still called while GitHub is open');
-  assert.equal(http.circuitState('https://registry.npmjs.org'), 'closed');
+  assert.equal(http.circuitState('registry.npmjs.org'), 'closed');
   assert.equal(githubCalls, 1);
+});
+
+test('breaker routes are isolated: a GraphQL outage leaves search, releases and npm usable', async () => {
+  const http = new HttpClient({
+    fetch: scriptedFetch((url) => {
+      if (url.startsWith('https://api.github.com/graphql')) return response('graphql down', { status: 502 });
+      return response({ ok: true });
+    }).fetch,
+    retries: 0,
+    circuitThreshold: 1,
+    circuitCooldownMs: 60_000,
+    sleep: async () => {},
+  });
+
+  await assert.rejects(http.request('https://api.github.com/graphql', { method: 'POST', body: '{}' }));
+  assert.equal(http.circuitState('https://api.github.com/graphql'), 'open');
+  assert.equal(http.circuitState('api.github.com'), 'open');
+
+  const search = await http.json<{ ok: boolean }>('https://api.github.com/search/repositories?q=dsh');
+  assert.deepEqual(search.data, { ok: true }, 'REST search is not skipped by the GraphQL breaker');
+  const releases = await http.json<{ ok: boolean }>('https://api.github.com/repos/a/b/releases?per_page=100');
+  assert.deepEqual(releases.data, { ok: true }, 'releases are not skipped by the GraphQL breaker');
+  const npm = await http.json<{ ok: boolean }>('https://api.npmjs.org/downloads/point/last-week/pkg');
+  assert.deepEqual(npm.data, { ok: true }, 'npm downloads are independent of GitHub');
+
+  assert.equal(http.circuitState('https://api.github.com/search/repositories?q=dsh'), 'closed');
+  assert.equal(http.circuitState('https://api.github.com/repos/a/b/releases?per_page=100'), 'closed');
+  assert.equal(http.circuitState('api.npmjs.org'), 'closed');
+});
+
+test('request stats count every fetch and track the latest rate-limit remaining', async () => {
+  let calls = 0;
+  const http = new HttpClient({
+    fetch: scriptedFetch(() => {
+      calls += 1;
+      if (calls === 1) return response({ ok: true }, { headers: { 'x-ratelimit-remaining': '42' } });
+      if (calls === 2) return response('', { status: 304, headers: { 'x-ratelimit-remaining': '41' } });
+      if (calls === 3) return response({ ok: true });
+      return response('bad request', { status: 400 });
+    }).fetch,
+    retries: 0,
+  });
+
+  assert.deepEqual(http.requestStats(), { requests: 0, rateLimitRemaining: null });
+
+  await http.request('https://api.github.com/repos/a/b/releases');
+  assert.deepEqual(http.requestStats(), { requests: 1, rateLimitRemaining: 42 });
+
+  const cached = await http.request('https://api.github.com/repos/a/b/releases', { etag: 'etag-1' });
+  assert.equal(cached.notModified, true);
+  assert.deepEqual(http.requestStats(), { requests: 2, rateLimitRemaining: 41 }, '304 responses also update the header');
+
+  await http.request('https://api.github.com/repos/a/b/releases');
+  assert.deepEqual(http.requestStats(), { requests: 3, rateLimitRemaining: 41 }, 'a missing header keeps the previous value');
+
+  await assert.rejects(http.request('https://api.github.com/repos/a/b/releases'));
+  assert.deepEqual(http.requestStats(), { requests: 4, rateLimitRemaining: 41 }, 'failed requests are counted');
+
+  http.resetRequestStats();
+  assert.deepEqual(http.requestStats(), { requests: 0, rateLimitRemaining: null });
 });
 
 test('request headers include the user agent, auth is optional, and GitHub headers are well-formed', async () => {

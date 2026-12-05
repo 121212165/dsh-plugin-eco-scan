@@ -5,11 +5,14 @@ import { test } from 'node:test';
 import { renderScanReport, runScan } from '../../src/core/scan.ts';
 import { HttpClient } from '../../src/core/http.ts';
 import {
+  acquireScanLock,
   allMappings,
   getReleaseCache,
   getRepo,
   npmStat,
   recordScanError,
+  releaseScanLock,
+  scanStages,
   segmentsForRepo,
   snapshotDates,
   snapshotsForDate,
@@ -104,6 +107,7 @@ test('a full scan collects GitHub, npm and releases into a consistent snapshot',
     now: NOW,
     http: client(scriptedFetch(router).fetch),
     releaseBudget: 10,
+    withReleases: true,
   });
 
   assert.equal(report.status, 'ok', report.errors.join(' | '));
@@ -245,6 +249,11 @@ test('a dead npm stage is reported instead of storing zero packages silently', a
   assert.equal(report.npmPackages, 0);
   assert.ok(report.errors.some((message) => message.startsWith('npm:')), report.errors.join(' | '));
   assert.equal(snapshotsForDate(db, '2026-10-29').length, 1, 'the repo still gets a snapshot, just without npm data');
+  const aggregated = db.raw
+    .prepare('SELECT host, status, kind, occurrences FROM scan_errors WHERE scan_id = ? AND host IS NOT NULL')
+    .all(report.scanId) as { host: string; status: number | null; kind: string | null; occurrences: number }[];
+  assert.ok(aggregated.length >= 1, 'http failures are stored with host/status metadata for GROUP BY');
+  assert.ok(aggregated.every((row) => typeof row.host === 'string'));
 });
 
 test('scan releases stage is bounded by the budget and cached with its ETag', async () => {
@@ -257,13 +266,82 @@ test('scan releases stage is bounded by the budget and cached with its ETag', as
     now: NOW,
     http: client(scripted.fetch),
     releaseBudget: 1,
+    withReleases: true,
   });
   assert.equal(report.status, 'ok');
   const releaseCalls = scripted.calls.filter((call) => call.url.includes('/releases'));
   assert.equal(releaseCalls.length, 1);
   assert.equal(getReleaseCache(db, 'alice/dsh-plugin-eco-scan')?.etag, 'rel-1');
 
-  const second = await runScan(db, { dataDir, token: 'tok', now: NOW, http: client(scripted.fetch), releaseBudget: 1 });
+  const second = await runScan(db, { dataDir, token: 'tok', now: NOW, http: client(scripted.fetch), releaseBudget: 1, withReleases: true });
   assert.equal(second.status, 'ok');
   assert.equal(scripted.calls.filter((call) => call.url.includes('/releases')).length, 1, 'fresh cache suppresses the second fetch');
+});
+
+test('releases are skipped by default and leave the snapshot release column empty', async () => {
+  const { db } = tempDb();
+  const dataDir = join(work, `scan-no-releases-${Math.random().toString(36).slice(2)}`);
+  const scripted = scriptedFetch(router);
+  const report = await runScan(db, { dataDir, token: 'tok', now: NOW, http: client(scripted.fetch) });
+
+  assert.equal(report.status, 'ok', report.errors.join(' | '));
+  assert.equal(scripted.calls.filter((call) => call.url.includes('/releases')).length, 0);
+  assert.equal(snapshotsForDate(db, '2026-10-29')[0]?.releaseDownloads, null);
+  assert.equal(getReleaseCache(db, 'alice/dsh-plugin-eco-scan'), null);
+});
+
+test('a held scan lock makes runScan fail without creating a scan row', async () => {
+  const { db } = tempDb();
+  const dataDir = join(work, `scan-locked-${Math.random().toString(36).slice(2)}`);
+  assert.equal(acquireScanLock(db, 'other-owner', 999, NOW), true);
+  try {
+    const before = (db.raw.prepare('SELECT COUNT(*) AS n FROM scans').get() as { n: number }).n;
+    let calls = 0;
+    const report = await runScan(db, {
+      dataDir,
+      now: NOW,
+      http: client(scriptedFetch(() => {
+        calls += 1;
+        return response('should not be called', { status: 500 });
+      }).fetch),
+    });
+    assert.equal(report.status, 'failed');
+    assert.equal(report.scanId, 0);
+    assert.ok(report.errors.includes('scan: another scan is running (lock held)'));
+    assert.equal((db.raw.prepare('SELECT COUNT(*) AS n FROM scans').get() as { n: number }).n, before);
+    assert.equal(calls, 0, 'no collector runs while the lock belongs to someone else');
+  } finally {
+    releaseScanLock(db, 'other-owner');
+  }
+});
+
+test('executed stages record requests and item counts in scan_stages', async () => {
+  const { db } = tempDb();
+  const dataDir = join(work, `scan-stages-${Math.random().toString(36).slice(2)}`);
+  const report = await runScan(db, {
+    dataDir,
+    token: 'tok',
+    now: NOW,
+    http: client(scriptedFetch(router).fetch),
+    withReleases: true,
+    releaseBudget: 5,
+  });
+
+  assert.equal(report.status, 'ok', report.errors.join(' | '));
+  assert.deepEqual(
+    report.stages.map((stage) => stage.stage).sort(),
+    ['corpus', 'details', 'npm', 'releases', 'snapshot'],
+  );
+  const persisted = scanStages(db, report.scanId);
+  for (const stage of ['corpus', 'details', 'npm', 'snapshot']) {
+    const row = persisted.find((entry) => entry.stage === stage);
+    assert.ok(row, `stage ${stage} is persisted`);
+    assert.ok(row.requests >= 0, `${stage} requests are non-negative`);
+    assert.ok(row.items >= 0, `${stage} items are non-negative`);
+    assert.ok(row.durationMs >= 0);
+  }
+  const corpus = persisted.find((entry) => entry.stage === 'corpus');
+  assert.equal(corpus?.items, 1);
+  const snapshot = persisted.find((entry) => entry.stage === 'snapshot');
+  assert.equal(snapshot?.items, 1);
 });

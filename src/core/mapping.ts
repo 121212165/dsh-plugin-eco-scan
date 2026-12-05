@@ -201,6 +201,191 @@ export function buildMappings(input: {
   return { mapping, unmatched, ambiguous };
 }
 
+export interface IndexedMappingInput {
+  repoIds: readonly string[];
+  packages: readonly NpmPackageInfo[];
+  manual?: readonly MappingPair[];
+  awesome?: readonly MappingPair[];
+  packageJson?: readonly MappingPair[];
+  existing?: readonly MappingRow[];
+  repoStars?: ReadonlyMap<string, number>;
+  heuristicFloor?: number; // 0.85 by default
+  now?: string;
+}
+
+export interface PackageHintRepo {
+  id: string;
+  pkgName?: string | null;
+  pkgRepository?: string | null;
+}
+
+/** Names too generic to identify one repo; they never enter the stem indexes
+ * (otherwise a single package would claim hundreds of similarly named repos). */
+const GENERIC_PACKAGE_NAMES = new Set(['dsh', 'plugin', 'plugins', 'dsh-plugin', 'dsh-plugins']);
+
+const MAX_TOKEN_CANDIDATES = 40;
+const DEFAULT_INDEXED_FLOOR = 0.85;
+
+function appendIndex(index: Map<string, string[]>, key: string, name: string): void {
+  const list = index.get(key);
+  if (list) list.push(name);
+  else index.set(key, [name]);
+}
+
+/** Map a package.json hint back to its repo. Only accepts the hint when the
+ * declared repository resolves to the same repo id, which rejects monorepo
+ * sub-packages and unrelated packages that merely reuse a name. */
+export function packageJsonMappings(repos: readonly PackageHintRepo[]): MappingPair[] {
+  const pairs: MappingPair[] = [];
+  for (const repo of repos) {
+    const npmName = repo.pkgName ?? '';
+    if (!npmName) continue;
+    const repoId = normalizeRepoId(repo.id);
+    const declared = repoFromRepositoryUrl(repo.pkgRepository ?? null);
+    if (!declared || declared !== repoId) continue;
+    pairs.push({ repoId, npmName, confidence: 1, source: 'registry' });
+  }
+  return pairs;
+}
+
+/** Keep at most one repo per package: manual rows are an explicit exception
+ * and all survive; otherwise the row with the highest confidence, then the
+ * most stars, then the lowest repo id wins. Input order is preserved. */
+export function enforceOnePackageOneRepo(
+  mapping: readonly MappingRow[],
+  repoStars?: ReadonlyMap<string, number>,
+): MappingRow[] {
+  const groups = new Map<string, { row: MappingRow; index: number }[]>();
+  mapping.forEach((row, index) => {
+    const entry = { row, index };
+    const list = groups.get(row.npmName);
+    if (list) list.push(entry);
+    else groups.set(row.npmName, [entry]);
+  });
+  const keep = new Set<number>();
+  for (const list of groups.values()) {
+    const manual = list.filter((entry) => entry.row.source === 'manual');
+    if (manual.length) {
+      for (const entry of manual) keep.add(entry.index);
+      continue;
+    }
+    let best = list[0];
+    if (!best) continue;
+    for (const entry of list) {
+      if (compareMappingRows(entry.row, best.row, repoStars) < 0) best = entry;
+    }
+    keep.add(best.index);
+  }
+  return mapping.filter((_row, index) => keep.has(index));
+}
+
+function compareMappingRows(a: MappingRow, b: MappingRow, repoStars?: ReadonlyMap<string, number>): number {
+  if (a.confidence !== b.confidence) return b.confidence - a.confidence;
+  const aStars = repoStars?.get(a.repoId) ?? 0;
+  const bStars = repoStars?.get(b.repoId) ?? 0;
+  if (aStars !== bStars) return bStars - aStars;
+  return a.repoId.localeCompare(b.repoId);
+}
+
+/** Index-driven mapping build: authoritative sources first, then existing rows
+ * that pass the trim floor, then heuristics for still-uncovered repos. The
+ * heuristic pass looks candidates up in inverted stem/prefix/token indexes
+ * instead of scoring every repo against every package. A tie at the top score
+ * is reported as ambiguous and skipped rather than resolved arbitrarily. */
+export function buildMappingsIndexed(input: IndexedMappingInput): MappingResult {
+  const repos = new Set(input.repoIds.map(normalizeRepoId));
+  const floor = input.heuristicFloor ?? DEFAULT_INDEXED_FLOOR;
+
+  const authoritativeAll = [
+    ...(input.manual ?? []),
+    ...(input.awesome ?? []),
+    ...(input.packageJson ?? []),
+    ...registryMappings(input.packages),
+  ];
+  // A package claimed by any authoritative source is off limits to heuristics,
+  // even when its owner is outside this corpus.
+  const reservedPackageNames = new Set(authoritativeAll.map((pair) => pair.npmName));
+
+  const byRepo = new Map<string, MappingRow[]>();
+  const seen = new Set<string>();
+  const addRow = (row: MappingRow): void => {
+    if (!row.npmName) return;
+    const repoId = normalizeRepoId(row.repoId);
+    if (!repos.has(repoId)) return;
+    const key = `${repoId}\u0000${row.npmName}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const normalized: MappingRow = { repoId, npmName: row.npmName, confidence: row.confidence, source: row.source };
+    const list = byRepo.get(repoId);
+    if (list) list.push(normalized);
+    else byRepo.set(repoId, [normalized]);
+  };
+  for (const pair of authoritativeAll) addRow(pair);
+  for (const row of input.existing ?? []) {
+    if (row.source === 'heuristic' && row.confidence < floor) continue;
+    addRow(row);
+  }
+
+  // Inverted indexes: exact stem, 4/6-char prefixes, and stem tokens. Generic
+  // package names are skipped entirely so they cannot match on exact stem.
+  const exactStem = new Map<string, string[]>();
+  const prefix4 = new Map<string, string[]>();
+  const prefix6 = new Map<string, string[]>();
+  const tokenIndex = new Map<string, string[]>();
+  const packageNames = [...new Set(input.packages.map((pkg) => pkg.name))];
+  for (const name of packageNames) {
+    const stem = normalizePackageStem(name);
+    if (!stem) continue;
+    if (GENERIC_PACKAGE_NAMES.has(name.toLowerCase()) || GENERIC_PACKAGE_NAMES.has(stem)) continue;
+    appendIndex(exactStem, stem, name);
+    const p4 = stem.slice(0, 4);
+    if (p4.length >= 4) appendIndex(prefix4, p4, name);
+    const p6 = stem.slice(0, 6);
+    if (p6.length >= 6) appendIndex(prefix6, p6, name);
+    for (const token of stem.split('-')) {
+      if (token.length >= 3) appendIndex(tokenIndex, token, name);
+    }
+  }
+
+  const candidatesFor = (repoId: string): string[] => {
+    const stem = normalizeRepoStem(repoId);
+    if (!stem) return [];
+    const candidates = new Set<string>();
+    for (const name of exactStem.get(stem) ?? []) candidates.add(name);
+    for (const name of prefix4.get(stem.slice(0, 4)) ?? []) candidates.add(name);
+    for (const name of prefix6.get(stem.slice(0, 6)) ?? []) candidates.add(name);
+    for (const token of stem.split('-')) {
+      if (token.length < 3) continue;
+      for (const name of (tokenIndex.get(token) ?? []).slice(0, MAX_TOKEN_CANDIDATES)) candidates.add(name);
+    }
+    return [...candidates];
+  };
+
+  const ambiguous: { repoId: string; candidates: string[] }[] = [];
+  for (const repoId of [...repos].sort()) {
+    if (byRepo.has(repoId)) continue;
+    const scored = candidatesFor(repoId)
+      .filter((name) => !reservedPackageNames.has(name))
+      .map((name) => ({ npmName: name, confidence: heuristicConfidence(repoId, name) }))
+      .filter((candidate) => candidate.confidence >= floor);
+    if (!scored.length) continue;
+    const best = scored.reduce((left, right) => (right.confidence > left.confidence ? right : left));
+    const ties = scored.filter((candidate) => candidate.confidence === best.confidence);
+    if (ties.length > 1) {
+      ambiguous.push({ repoId, candidates: ties.map((tie) => tie.npmName).sort((a, b) => a.localeCompare(b)) });
+      continue;
+    }
+    addRow({ repoId, npmName: best.npmName, confidence: best.confidence, source: 'heuristic' });
+  }
+
+  const enforced = enforceOnePackageOneRepo([...byRepo.values()].flat(), input.repoStars);
+  const mapping = [...enforced].sort((a, b) => a.repoId.localeCompare(b.repoId) || b.confidence - a.confidence);
+  const covered = new Set(mapping.map((row) => row.repoId));
+  const unmatched = [...repos].filter((repoId) => !covered.has(repoId)).sort();
+  void input.now;
+  return { mapping, unmatched, ambiguous };
+}
+
 /** Primary package per repo: highest confidence, then manual first. */
 export function primaryPackage(rows: readonly MappingRow[]): MappingRow | null {
   let best: MappingRow | null = null;

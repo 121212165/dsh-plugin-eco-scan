@@ -1,8 +1,9 @@
 /** GitHub collector. GraphQL is the primary path: cursor pagination past the
  * 1,000-result REST window per query, several corpus queries (topics, names,
- * description terms) for coverage, and a single batched detail query per 25
+ * description terms) for coverage, and a single batched detail query per 100
  * repos (CI workflows, test trees, contributor count, recent issue close
- * times). REST is a fallback that still works without a token.
+ * times, package.json name/repository). REST is a fallback that still works
+ * without a token.
  *
  * Note on ETag: GitHub's GraphQL endpoint is POST-only and does not emit
  * validators, so conditional requests apply to REST paths (search fallback,
@@ -67,6 +68,7 @@ query EcoDetails($ids: [ID!]!) {
       workflows: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name } } }
       testdir: object(expression: "HEAD:test") { ... on Tree { entries { name } } }
       testsdir: object(expression: "HEAD:tests") { ... on Tree { entries { name } } }
+      packageJson: object(expression: "HEAD:package.json") { ... on Blob { text } }
       recentIssues: issues(states: CLOSED, last: 5, orderBy: { field: UPDATED_AT, direction: DESC }) {
         nodes { createdAt closedAt }
       }
@@ -247,7 +249,7 @@ export async function enrichDetails(
   options: GithubOptions & { ttlHint?: (repo: RepoFacts) => boolean },
 ): Promise<{ enriched: number; errors: string[] }> {
   const targets = repos.filter((repo) => repo.nodeId && (options.ttlHint ? options.ttlHint(repo) : true));
-  const batchSize = Math.max(1, options.detailBatchSize ?? 25);
+  const batchSize = Math.max(1, options.detailBatchSize ?? 100);
   const errors: string[] = [];
   let enriched = 0;
   for (let index = 0; index < targets.length; index += batchSize) {
@@ -285,6 +287,33 @@ function applyDetails(target: RepoFacts, node: Record<string, unknown>): void {
   target.testsCount = (testDir?.length ?? 0) + (testsDir?.length ?? 0);
   target.contributors = isRecord(node.mentionableUsers) ? asNumber(node.mentionableUsers.totalCount) : null;
   target.issueCloseHours = closeHours(node.recentIssues);
+  const pkg = parsePackageJson(node.packageJson);
+  target.pkgName = pkg.name;
+  target.pkgRepository = pkg.repository;
+}
+
+const MAX_PACKAGE_JSON_BYTES = 200 * 1024;
+
+/** Extract name/repository from the raw package.json Blob text. A missing,
+ * oversized or malformed file yields nulls instead of an error: mapping
+ * still has to work for repos that never published a package. */
+function parsePackageJson(value: unknown): { name: string | null; repository: string | null } {
+  if (!isRecord(value)) return { name: null, repository: null };
+  const text = asString(value.text);
+  if (!text || text.length > MAX_PACKAGE_JSON_BYTES) return { name: null, repository: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { name: null, repository: null };
+  }
+  if (!isRecord(parsed)) return { name: null, repository: null };
+  const name = asString(parsed.name);
+  const source = parsed.repository;
+  let repository: string | null = null;
+  if (typeof source === 'string') repository = source;
+  else if (isRecord(source)) repository = asString(source.url);
+  return { name, repository };
 }
 
 function closeHours(value: unknown): number | null {

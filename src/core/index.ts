@@ -7,9 +7,10 @@ export { fetchCorpus, fetchCorpusGraphql, fetchCorpusRest, enrichDetails, CORPUS
 export { searchPackages, fetchDownloadStats, weekGrowthFrom, rangeWindow, downloadWindows, type NpmPackageInfo, type NpmSearchResult, type DownloadResult, type DownloadWindows } from './collectors/npm.ts';
 export { fetchReleaseDownloads, fetchReleaseBatch } from './collectors/releases.ts';
 export { buildMappings, parseManualMapping, parseAwesomeReadme, registryMappings, repoFromRepositoryUrl, heuristicConfidence, normalizePackageStem, normalizeRepoStem, primaryPackage, levenshtein, type MappingPair, type MappingResult } from './mapping.ts';
+export { buildMappingsIndexed, enforceOnePackageOneRepo, packageJsonMappings, type IndexedMappingInput, type PackageHintRepo } from './mapping.ts';
 export { SegmentBook, applyOverride, type SegmentRule, type SegmentInput } from './segmentation.ts';
 export { scoreRepos, rankInSegment, smoothedGrowth, velocityScore, adoptionScore, qualityScore, maintenanceScore, WEIGHTS, VELOCITY_PRIOR, MIN_PREV_FOR_VELOCITY, type ScoreInput, type ScoreResult } from './scoring.ts';
-export { scoredSet, topRows, diffRows, overview, unmatchedRepos, queryReadOnly, assertReadOnlySql, coverage, scoreSummary, snapshotExportRows, UnsafeQueryError, type SqlResult, type ScoredSet, type SnapshotExportRow } from './queries.ts';
+export { scoredSet, topRows, diffRows, overview, unmatchedRepos, queryReadOnly, assertReadOnlySql, coverage, scoreSummary, snapshotExportRows, qualifiedLatestSnapshotDate, UnsafeQueryError, type SqlResult, type ScoredSet, type SnapshotExportRow } from './queries.ts';
 export { buildExport, buildPanel, type ExportFormat, type ExportResult } from './exporters.ts';
 export { renderPanel, sparkline, htmlEscape, pct, type PanelData } from './panel.ts';
 export { repoSeries, segmentHeatmap, lastSnapshotDates, type RepoPoint, type SegmentHeatmap } from './history.ts';
@@ -17,6 +18,6 @@ export { calibrate, renderCalibration, spearman, ranks, type CalibrationReport, 
 export { Scheduler, parseSchedule, nextRunAt, describeSchedule, ScheduleError, SCHEDULE_HINT, type ScheduleSpec, type SchedulerOptions } from './scheduler.ts';
 export { parseAlertRules, loadAlertRules, evaluateAlerts, deliverWebhook, type AlertRule, type AlertEvent, type AlertRun } from './alerts.ts';
 export { migrateV1, v1Files, parseV1Line, type MigrateResult } from './migrate.ts';
-export { runScan, renderScanReport, type ScanOptions, type ScanReport } from './scan.ts';
+export { runScan, runReleases, renderScanReport, type ScanOptions, type ScanReport, type ReleaseRunOptions, type ReleaseRunReport } from './scan.ts';
 export * from './storage.ts';
 export type { RepoFacts, StoredRepo, SnapshotRow, SegmentLabel, MappingRow, ScanRecord, HealthReport, DiffRow, TopRow, OverviewRow, NpmStat, ErrorsByStage } from './types.ts';

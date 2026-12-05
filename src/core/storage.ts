@@ -1,5 +1,7 @@
 /** Persistence API over the v2 schema. Every write is an idempotent upsert so
  * a crashed scan can be resumed without duplicating rows. */
+import type { StatementSync } from 'node:sqlite';
+
 import type { EcoDb } from './db.ts';
 import { getMeta, setMeta, transaction } from './db.ts';
 import type {
@@ -16,6 +18,24 @@ import type {
   StoredRepo,
 } from './types.ts';
 import { asStringArray, normalizeRepoId } from './util.ts';
+
+/** Prepared statements are cached per connection: snapshot writes prepare the
+ * same handful of SQL templates tens of thousands of times per scan otherwise. */
+const statementCache = new WeakMap<EcoDb, Map<string, StatementSync>>();
+
+function stmt(db: EcoDb, sql: string): StatementSync {
+  let cached = statementCache.get(db);
+  if (!cached) {
+    cached = new Map<string, StatementSync>();
+    statementCache.set(db, cached);
+  }
+  let statement = cached.get(sql);
+  if (!statement) {
+    statement = db.raw.prepare(sql);
+    cached.set(sql, statement);
+  }
+  return statement;
+}
 
 interface RepoRow {
   id: string;
@@ -35,6 +55,10 @@ interface RepoRow {
   issue_close_hours: number | null;
   archived: number;
   details_fetched_at: string | null;
+  node_id: string | null;
+  pkg_name: string | null;
+  pkg_repo: string | null;
+  last_seen_at: string | null;
   updated_at: string;
 }
 
@@ -57,56 +81,66 @@ function toRepo(row: RepoRow): StoredRepo {
     issueCloseHours: row.issue_close_hours,
     archived: row.archived !== 0,
     detailsFetchedAt: row.details_fetched_at,
+    pkgName: row.pkg_name,
+    pkgRepository: row.pkg_repo,
+    ...(row.node_id ? { nodeId: row.node_id } : {}),
     updatedAt: row.updated_at,
   };
 }
 
 export function upsertRepo(db: EcoDb, facts: RepoFacts, now = new Date().toISOString()): void {
-  db.raw
-    .prepare(
-      `INSERT INTO repos (id, description, stars, forks, open_issues, language, license, topics,
-         created_at, pushed_at, last_commit_at, contributors_count, ci, tests_count, issue_close_hours,
-         archived, details_fetched_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         description = excluded.description,
-         stars = excluded.stars,
-         forks = excluded.forks,
-         open_issues = excluded.open_issues,
-         language = excluded.language,
-         license = excluded.license,
-         topics = excluded.topics,
-         created_at = excluded.created_at,
-         pushed_at = excluded.pushed_at,
-         last_commit_at = COALESCE(excluded.last_commit_at, repos.last_commit_at),
-         contributors_count = COALESCE(excluded.contributors_count, repos.contributors_count),
-         ci = COALESCE(excluded.ci, repos.ci),
-         tests_count = COALESCE(excluded.tests_count, repos.tests_count),
-         issue_close_hours = COALESCE(excluded.issue_close_hours, repos.issue_close_hours),
-         archived = excluded.archived,
-         details_fetched_at = COALESCE(excluded.details_fetched_at, repos.details_fetched_at),
-         updated_at = excluded.updated_at`,
-    )
-    .run(
-      normalizeRepoId(facts.id),
-      facts.description,
-      facts.stars,
-      facts.forks,
-      facts.openIssues,
-      facts.language,
-      facts.license,
-      JSON.stringify(facts.topics),
-      facts.createdAt,
-      facts.pushedAt,
-      facts.lastCommitAt,
-      facts.contributors,
-      facts.ci === null ? null : facts.ci ? 1 : 0,
-      facts.testsCount,
-      facts.issueCloseHours,
-      facts.archived ? 1 : 0,
-      null,
-      now,
-    );
+  stmt(
+    db,
+    `INSERT INTO repos (id, description, stars, forks, open_issues, language, license, topics,
+       created_at, pushed_at, last_commit_at, contributors_count, ci, tests_count, issue_close_hours,
+       archived, details_fetched_at, node_id, pkg_name, pkg_repo, last_seen_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       description = excluded.description,
+       stars = excluded.stars,
+       forks = excluded.forks,
+       open_issues = excluded.open_issues,
+       language = excluded.language,
+       license = excluded.license,
+       topics = excluded.topics,
+       created_at = excluded.created_at,
+       pushed_at = excluded.pushed_at,
+       last_commit_at = COALESCE(excluded.last_commit_at, repos.last_commit_at),
+       contributors_count = COALESCE(excluded.contributors_count, repos.contributors_count),
+       ci = COALESCE(excluded.ci, repos.ci),
+       tests_count = COALESCE(excluded.tests_count, repos.tests_count),
+       issue_close_hours = COALESCE(excluded.issue_close_hours, repos.issue_close_hours),
+       archived = excluded.archived,
+       details_fetched_at = COALESCE(excluded.details_fetched_at, repos.details_fetched_at),
+       node_id = COALESCE(excluded.node_id, repos.node_id),
+       pkg_name = COALESCE(excluded.pkg_name, repos.pkg_name),
+       pkg_repo = COALESCE(excluded.pkg_repo, repos.pkg_repo),
+       last_seen_at = excluded.last_seen_at,
+       updated_at = excluded.updated_at`,
+  ).run(
+    normalizeRepoId(facts.id),
+    facts.description,
+    facts.stars,
+    facts.forks,
+    facts.openIssues,
+    facts.language,
+    facts.license,
+    JSON.stringify(facts.topics),
+    facts.createdAt,
+    facts.pushedAt,
+    facts.lastCommitAt,
+    facts.contributors,
+    facts.ci === null ? null : facts.ci ? 1 : 0,
+    facts.testsCount,
+    facts.issueCloseHours,
+    facts.archived ? 1 : 0,
+    null,
+    facts.nodeId ?? null,
+    facts.pkgName ?? null,
+    facts.pkgRepository ?? null,
+    now,
+    now,
+  );
 }
 
 export function upsertRepoDetails(db: EcoDb, facts: RepoFacts, now = new Date().toISOString()): void {
@@ -133,27 +167,26 @@ export function repoCount(db: EcoDb): number {
 }
 
 export function writeSnapshot(db: EcoDb, snapshot: SnapshotWrite, now = new Date().toISOString()): void {
-  db.raw
-    .prepare(
-      `INSERT INTO snapshots (repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(repo_id, scan_date) DO UPDATE SET
-         stars = excluded.stars,
-         npm_weekly = excluded.npm_weekly,
-         release_downloads = excluded.release_downloads,
-         segment = excluded.segment,
-         segment_confidence = excluded.segment_confidence`,
-    )
-    .run(
-      normalizeRepoId(snapshot.repoId),
-      snapshot.date,
-      snapshot.stars,
-      snapshot.npmWeekly,
-      snapshot.releaseDownloads,
-      snapshot.segment,
-      snapshot.segmentConfidence,
-      now,
-    );
+  stmt(
+    db,
+    `INSERT INTO snapshots (repo_id, scan_date, stars, npm_weekly, release_downloads, segment, segment_confidence, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(repo_id, scan_date) DO UPDATE SET
+       stars = excluded.stars,
+       npm_weekly = excluded.npm_weekly,
+       release_downloads = excluded.release_downloads,
+       segment = excluded.segment,
+       segment_confidence = excluded.segment_confidence`,
+  ).run(
+    normalizeRepoId(snapshot.repoId),
+    snapshot.date,
+    snapshot.stars,
+    snapshot.npmWeekly,
+    snapshot.releaseDownloads,
+    snapshot.segment,
+    snapshot.segmentConfidence,
+    now,
+  );
 }
 
 export function snapshotDates(db: EcoDb): string[] {
@@ -204,15 +237,17 @@ export function previousSnapshotDate(db: EcoDb, date: string): string | null {
   return row?.date ?? null;
 }
 
-export function replaceSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now = new Date().toISOString()): void {
+/** Replaces a repo's labels without opening its own transaction so callers can
+ * batch many repos into one commit. */
+export function writeSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now = new Date().toISOString()): void {
   const id = normalizeRepoId(repoId);
-  transaction(db, () => {
-    db.raw.prepare('DELETE FROM repo_segments WHERE repo_id = ?').run(id);
-    const insert = db.raw.prepare(
-      'INSERT INTO repo_segments (repo_id, segment, confidence, source, updated_at) VALUES (?, ?, ?, ?, ?)',
-    );
-    for (const label of labels) insert.run(id, label.segment, label.confidence, label.source, now);
-  });
+  stmt(db, 'DELETE FROM repo_segments WHERE repo_id = ?').run(id);
+  const insert = stmt(db, 'INSERT INTO repo_segments (repo_id, segment, confidence, source, updated_at) VALUES (?, ?, ?, ?, ?)');
+  for (const label of labels) insert.run(id, label.segment, label.confidence, label.source, now);
+}
+
+export function replaceSegments(db: EcoDb, repoId: string, labels: SegmentLabel[], now = new Date().toISOString()): void {
+  transaction(db, () => writeSegments(db, repoId, labels, now));
 }
 
 export function segmentsForRepo(db: EcoDb, repoId: string): SegmentLabel[] {
@@ -236,7 +271,8 @@ export function allSegments(db: EcoDb): Map<string, SegmentLabel[]> {
 }
 
 export function writeSnapshotSegments(db: EcoDb, repoId: string, date: string, labels: SegmentLabel[]): void {
-  const insert = db.raw.prepare(
+  const insert = stmt(
+    db,
     'INSERT OR REPLACE INTO snapshot_segments (repo_id, scan_date, segment, confidence) VALUES (?, ?, ?, ?)',
   );
   for (const label of labels) insert.run(normalizeRepoId(repoId), date, label.segment, label.confidence);
@@ -375,10 +411,34 @@ export function finishScan(
     .run(status, repoCount, durationMs, error, 'done', scanId);
 }
 
-export function recordScanError(db: EcoDb, scanId: number, stage: string, message: string, now = new Date().toISOString()): void {
+/** Errors are aggregated only when metadata is supplied: without a unique
+ * index over (scan, stage, message) a duplicate row is safer than failing the
+ * INSERT on databases that already contain legacy duplicates. */
+export function recordScanError(
+  db: EcoDb,
+  scanId: number,
+  stage: string,
+  message: string,
+  now = new Date().toISOString(),
+  meta?: { host?: string | null; status?: number | null; kind?: string | null },
+): void {
+  const text = message.slice(0, 2000);
+  if (!meta) {
+    db.raw
+      .prepare('INSERT INTO scan_errors (scan_id, stage, message, created_at) VALUES (?, ?, ?, ?)')
+      .run(scanId, stage, text, now);
+    return;
+  }
+  const updated = db.raw
+    .prepare('UPDATE scan_errors SET occurrences = occurrences + 1, created_at = ? WHERE scan_id = ? AND stage = ? AND message = ?')
+    .run(now, scanId, stage, text);
+  if (Number(updated.changes) > 0) return;
   db.raw
-    .prepare('INSERT INTO scan_errors (scan_id, stage, message, created_at) VALUES (?, ?, ?, ?)')
-    .run(scanId, stage, message.slice(0, 2000), now);
+    .prepare(
+      `INSERT INTO scan_errors (scan_id, stage, message, host, status, kind, occurrences, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+    )
+    .run(scanId, stage, text, meta.host ?? null, meta.status ?? null, meta.kind ?? null, now);
 }
 
 export function lastScan(db: EcoDb): ScanRecord | null {
@@ -427,11 +487,36 @@ export function scanById(db: EcoDb, id: number): ScanRecord | null {
 export function getReleaseCache(
   db: EcoDb,
   repoId: string,
-): { downloads: number | null; etag: string | null; fetchedAt: string } | null {
-  const row = db.raw.prepare('SELECT downloads, etag, fetched_at FROM release_cache WHERE repo_id = ?').get(normalizeRepoId(repoId)) as
-    | { downloads: number | null; etag: string | null; fetched_at: string }
+): { downloads: number | null; etag: string | null; recentDownloads: number | null; fetchedAt: string } | null {
+  const row = db.raw
+    .prepare('SELECT downloads, etag, recent_downloads, fetched_at FROM release_cache WHERE repo_id = ?')
+    .get(normalizeRepoId(repoId)) as
+    | { downloads: number | null; etag: string | null; recent_downloads: number | null; fetched_at: string }
     | undefined;
-  return row ? { downloads: row.downloads, etag: row.etag, fetchedAt: row.fetched_at } : null;
+  return row ? { downloads: row.downloads, etag: row.etag, recentDownloads: row.recent_downloads, fetchedAt: row.fetched_at } : null;
+}
+
+/** One query for the whole cache so the release stage does not SELECT per repo. */
+export function releaseCaches(
+  db: EcoDb,
+): Map<string, { downloads: number | null; etag: string | null; recentDownloads: number | null; fetchedAt: string }> {
+  const rows = db.raw.prepare('SELECT repo_id, downloads, etag, recent_downloads, fetched_at FROM release_cache').all() as {
+    repo_id: string;
+    downloads: number | null;
+    etag: string | null;
+    recent_downloads: number | null;
+    fetched_at: string;
+  }[];
+  const map = new Map<string, { downloads: number | null; etag: string | null; recentDownloads: number | null; fetchedAt: string }>();
+  for (const row of rows) {
+    map.set(row.repo_id, {
+      downloads: row.downloads,
+      etag: row.etag,
+      recentDownloads: row.recent_downloads,
+      fetchedAt: row.fetched_at,
+    });
+  }
+  return map;
 }
 
 export function putReleaseCache(
@@ -440,13 +525,16 @@ export function putReleaseCache(
   downloads: number | null,
   etag: string | null,
   now = new Date().toISOString(),
+  recentDownloads: number | null = null,
 ): void {
   db.raw
     .prepare(
-      `INSERT INTO release_cache (repo_id, downloads, etag, fetched_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT(repo_id) DO UPDATE SET downloads = excluded.downloads, etag = excluded.etag, fetched_at = excluded.fetched_at`,
+      `INSERT INTO release_cache (repo_id, downloads, etag, recent_downloads, fetched_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(repo_id) DO UPDATE SET downloads = excluded.downloads, etag = excluded.etag,
+         recent_downloads = COALESCE(excluded.recent_downloads, release_cache.recent_downloads),
+         fetched_at = excluded.fetched_at`,
     )
-    .run(normalizeRepoId(repoId), downloads, etag, now);
+    .run(normalizeRepoId(repoId), downloads, etag, recentDownloads, now);
 }
 
 export function getEtag(db: EcoDb, key: string): { etag: string; body: string | null } | null {
@@ -564,9 +652,198 @@ export function replaceMappings(db: EcoDb, rows: readonly MappingRow[], sources:
   });
 }
 
+/** Non-destructive merge: keeps rows from sources that were not re-collected. */
+export function upsertMappings(db: EcoDb, rows: readonly MappingRow[]): void {
+  transaction(db, () => {
+    const now = new Date().toISOString();
+    for (const row of rows) putMapping(db, row, now);
+  });
+}
+
+/** Drops low-confidence heuristic guesses; authoritative sources are untouched. */
+export function pruneWeakHeuristics(db: EcoDb, floor = 0.85): number {
+  const result = db.raw.prepare("DELETE FROM repo_npm_map WHERE source = 'heuristic' AND confidence < ?").run(floor);
+  return Number(result.changes);
+}
+
 export function latestOpenScan(db: EcoDb, scanDate: string): ScanRecord | null {
   const row = db.raw
     .prepare("SELECT * FROM scans WHERE scan_date = ? AND status != 'ok' AND stage != 'done' ORDER BY id DESC LIMIT 1")
     .get(scanDate) as ScanRow | undefined;
   return row ? toScan(row) : null;
+}
+
+export interface ScanLockInfo {
+  owner: string;
+  pid: number;
+  acquiredAt: string;
+  heartbeatAt: string;
+}
+
+const DEFAULT_LOCK_TTL_MS = 30 * 60 * 1000;
+
+interface ScanLockRow {
+  owner: string;
+  pid: number;
+  acquired_at: string;
+  heartbeat_at: string;
+}
+
+function readLockRow(db: EcoDb): ScanLockRow | undefined {
+  return db.raw.prepare('SELECT owner, pid, acquired_at, heartbeat_at FROM scan_lock WHERE id = 1').get() as
+    | ScanLockRow
+    | undefined;
+}
+
+/** Takes the singleton scan lock, steals it when the heartbeat is stale, and
+ * returns false instead of throwing when another process holds it. */
+export function acquireScanLock(db: EcoDb, owner: string, pid: number, now = new Date(), ttlMs = DEFAULT_LOCK_TTL_MS): boolean {
+  try {
+    return transaction(db, () => {
+      const row = readLockRow(db);
+      const stamp = now.toISOString();
+      if (!row) {
+        db.raw
+          .prepare('INSERT INTO scan_lock (id, owner, pid, acquired_at, heartbeat_at) VALUES (1, ?, ?, ?, ?)')
+          .run(owner, pid, stamp, stamp);
+        return true;
+      }
+      if (row.owner === owner) {
+        db.raw.prepare('UPDATE scan_lock SET heartbeat_at = ? WHERE id = 1').run(stamp);
+        return true;
+      }
+      const heartbeat = Date.parse(row.heartbeat_at);
+      if (!Number.isFinite(heartbeat) || now.getTime() - heartbeat > ttlMs) {
+        db.raw
+          .prepare('UPDATE scan_lock SET owner = ?, pid = ?, acquired_at = ?, heartbeat_at = ? WHERE id = 1')
+          .run(owner, pid, stamp, stamp);
+        return true;
+      }
+      return false;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/** Extends the heartbeat for the current owner; false when the lock is gone or
+ * has already expired into another owner's hands. */
+export function renewScanLock(db: EcoDb, owner: string, now = new Date(), ttlMs = DEFAULT_LOCK_TTL_MS): boolean {
+  try {
+    return transaction(db, () => {
+      const row = readLockRow(db);
+      if (!row || row.owner !== owner) return false;
+      const heartbeat = Date.parse(row.heartbeat_at);
+      if (!Number.isFinite(heartbeat) || now.getTime() - heartbeat > ttlMs) return false;
+      db.raw.prepare('UPDATE scan_lock SET heartbeat_at = ? WHERE id = 1').run(now.toISOString());
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function releaseScanLock(db: EcoDb, owner: string): void {
+  db.raw.prepare('DELETE FROM scan_lock WHERE id = 1 AND owner = ?').run(owner);
+}
+
+export function getScanLock(db: EcoDb): ScanLockInfo | null {
+  const row = readLockRow(db);
+  return row ? { owner: row.owner, pid: row.pid, acquiredAt: row.acquired_at, heartbeatAt: row.heartbeat_at } : null;
+}
+
+export interface ScanStageRecord {
+  stage: string;
+  startedAt: string;
+  durationMs: number;
+  requests: number;
+  items: number;
+  errors: number;
+  rateLimitRemaining: number | null;
+}
+
+export function recordScanStage(db: EcoDb, scanId: number, record: ScanStageRecord): void {
+  db.raw
+    .prepare(
+      `INSERT INTO scan_stages (scan_id, stage, started_at, duration_ms, requests, items, errors, rate_limit_remaining)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scan_id, stage) DO UPDATE SET
+         started_at = excluded.started_at,
+         duration_ms = excluded.duration_ms,
+         requests = excluded.requests,
+         items = excluded.items,
+         errors = excluded.errors,
+         rate_limit_remaining = excluded.rate_limit_remaining`,
+    )
+    .run(
+      scanId,
+      record.stage,
+      record.startedAt,
+      record.durationMs,
+      record.requests,
+      record.items,
+      record.errors,
+      record.rateLimitRemaining,
+    );
+}
+
+export function scanStages(db: EcoDb, scanId: number): ScanStageRecord[] {
+  const rows = db.raw
+    .prepare(
+      `SELECT stage, started_at, duration_ms, requests, items, errors, rate_limit_remaining
+       FROM scan_stages WHERE scan_id = ? ORDER BY started_at, stage`,
+    )
+    .all(scanId) as {
+    stage: string;
+    started_at: string;
+    duration_ms: number;
+    requests: number;
+    items: number;
+    errors: number;
+    rate_limit_remaining: number | null;
+  }[];
+  return rows.map((row) => ({
+    stage: row.stage,
+    startedAt: row.started_at,
+    durationMs: row.duration_ms,
+    requests: row.requests,
+    items: row.items,
+    errors: row.errors,
+    rateLimitRemaining: row.rate_limit_remaining,
+  }));
+}
+
+export interface HealthCheckResult {
+  ok: boolean;
+  problems: string[];
+}
+
+/** Read-only gate for `eco-core health --check`: never throws and never exits. */
+export function healthCheck(db: EcoDb, options: { now?: Date; maxAgeHours?: number; lockTtlMs?: number } = {}): HealthCheckResult {
+  const now = options.now ?? new Date();
+  const maxAgeHours = options.maxAgeHours ?? 26;
+  const lockTtlMs = options.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
+  const problems: string[] = [];
+
+  const scan = db.raw.prepare('SELECT created_at, status FROM scans ORDER BY id DESC LIMIT 1').get() as
+    | { created_at: string; status: string }
+    | undefined;
+  if (!scan) {
+    problems.push('no scans recorded');
+  } else {
+    const age = now.getTime() - Date.parse(scan.created_at);
+    if (!Number.isFinite(age) || age > maxAgeHours * 3_600_000) problems.push(`last scan is older than ${maxAgeHours}h`);
+    if (scan.status !== 'ok') problems.push(`last scan status is ${scan.status}`);
+  }
+
+  const lock = getScanLock(db);
+  if (lock) {
+    const heartbeat = Date.parse(lock.heartbeatAt);
+    if (!Number.isFinite(heartbeat) || now.getTime() - heartbeat > lockTtlMs) problems.push('scan lock heartbeat is stale');
+  }
+
+  const corpus = db.raw.prepare("SELECT value FROM meta WHERE key = 'corpus-complete'").get() as { value: string } | undefined;
+  if (corpus?.value === '0') problems.push('corpus-complete is 0');
+
+  return { ok: problems.length === 0, problems };
 }

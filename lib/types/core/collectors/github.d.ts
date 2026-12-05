@@ -1,8 +1,9 @@
 /** GitHub collector. GraphQL is the primary path: cursor pagination past the
  * 1,000-result REST window per query, several corpus queries (topics, names,
- * description terms) for coverage, and a single batched detail query per 25
+ * description terms) for coverage, and a single batched detail query per 100
  * repos (CI workflows, test trees, contributor count, recent issue close
- * times). REST is a fallback that still works without a token.
+ * times, package.json name/repository). REST is a fallback that still works
+ * without a token.
  *
  * Note on ETag: GitHub's GraphQL endpoint is POST-only and does not emit
  * validators, so conditional requests apply to REST paths (search fallback,

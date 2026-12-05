@@ -27,4 +27,24 @@ export declare function fetchReleaseBatch(http: HttpClient, repoIds: readonly st
     maxPages?: number;
     log?: (message: string) => void;
 }): Promise<ReleaseBatchEntry[]>;
+/** A repo plus its GraphQL node id: node ids are what `nodes(ids:)` needs. */
+export interface RepoNodeRef {
+    repoId: string;
+    nodeId: string;
+}
+export interface ReleaseRecentEntry {
+    repoId: string;
+    recentDownloads: number | null;
+    error: string | null;
+}
+/** Batch release downloads through the GraphQL `nodes(ids:)` API. One request
+ * covers up to `batchSize` repos; a failed batch marks only its own repos with
+ * an error and never rejects the whole call. Results keep the input order. */
+export declare function fetchRecentReleaseBatch(http: HttpClient, repos: readonly RepoNodeRef[], options?: {
+    token?: string;
+    batchSize?: number;
+    maxReleases?: number;
+    maxAssetsPerRelease?: number;
+    log?: (message: string) => void;
+}): Promise<ReleaseRecentEntry[]>;
 //# sourceMappingURL=releases.d.ts.map

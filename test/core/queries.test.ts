@@ -7,13 +7,14 @@ import {
   coverage,
   diffRows,
   overview,
+  qualifiedLatestSnapshotDate,
   queryReadOnly,
   scoreSummary,
   scoredSet,
   topRows,
   unmatchedRepos,
 } from '../../src/core/queries.ts';
-import { putMapping, replaceSegments, upsertNpmPackage, writeSnapshot, writeSnapshotSegments } from '../../src/core/storage.ts';
+import { finishScan, putMapping, replaceSegments, startScan, updateScan, upsertNpmPackage, writeSnapshot, writeSnapshotSegments } from '../../src/core/storage.ts';
 import { seedRepo, tempDb } from './helpers.ts';
 
 function snap(repoId: string, date: string, fields: Partial<{ stars: number; npmWeekly: number | null; releaseDownloads: number | null; segment: string }> = {}) {
@@ -190,4 +191,77 @@ test('scoreSummary reports median, outliers and insufficient counts', () => {
   ] as never[];
   assert.deepEqual(scoreSummary(rows), { median: 20, outliers: 1, insufficient: 1 });
   assert.deepEqual(scoreSummary([]), { median: 0, outliers: 0, insufficient: 0 });
+});
+
+test('default reads skip a newer partial snapshot that never finished its snapshot stage', () => {
+  const { db } = tempDb();
+  for (let index = 0; index < 10; index++) {
+    const id = `alice/repo-${index}`;
+    seedRepo(db, id);
+    writeSnapshot(db, snap(id, '2026-10-28', { npmWeekly: 10 }));
+  }
+  writeSnapshot(db, snap('alice/repo-0', '2026-10-29', { npmWeekly: 999 }));
+
+  const previous = startScan(db, '2026-10-28', '2026-10-28T00:00:00.000Z');
+  finishScan(db, previous, 'ok', 10, 10, null);
+  const latest = startScan(db, '2026-10-29', '2026-10-29T00:00:00.000Z');
+  finishScan(db, latest, 'partial', 1, 10, 'npm: circuit open');
+
+  assert.equal(qualifiedLatestSnapshotDate(db), '2026-10-28');
+  assert.equal(scoredSet(db).date, '2026-10-28');
+  assert.equal(topRows(db).date, '2026-10-28');
+  assert.equal(overview(db).date, '2026-10-28');
+  assert.equal(coverage(db).withWeekly, 10, 'coverage reads the qualified day, not the partial one');
+});
+
+test('a partial scan with a finished npm stage and a near-complete snapshot still qualifies', () => {
+  const { db } = tempDb();
+  for (let index = 0; index < 10; index++) {
+    const id = `alice/repo-${index}`;
+    seedRepo(db, id);
+    writeSnapshot(db, snap(id, '2026-10-28', { npmWeekly: 10 }));
+  }
+  for (let index = 0; index < 9; index++) {
+    writeSnapshot(db, snap(`alice/repo-${index}`, '2026-10-29', { npmWeekly: 20 }));
+  }
+  const previous = startScan(db, '2026-10-28', '2026-10-28T00:00:00.000Z');
+  finishScan(db, previous, 'ok', 10, 10, null);
+  const latest = startScan(db, '2026-10-29', '2026-10-29T00:00:00.000Z');
+  updateScan(db, latest, {
+    stage: 'snapshot',
+    checkpoint: { done: ['corpus', 'details', 'npm', 'snapshot'], date: '2026-10-29' },
+  });
+  finishScan(db, latest, 'partial', 9, 10, 'releases: timeout');
+
+  assert.equal(qualifiedLatestSnapshotDate(db), '2026-10-29');
+});
+
+test('a partial scan whose npm stage never completed is skipped even with a full snapshot', () => {
+  const { db } = tempDb();
+  for (let index = 0; index < 10; index++) {
+    const id = `alice/repo-${index}`;
+    seedRepo(db, id);
+    writeSnapshot(db, snap(id, '2026-10-28', { npmWeekly: 10 }));
+    writeSnapshot(db, snap(id, '2026-10-29', { npmWeekly: 999 }));
+  }
+  const previous = startScan(db, '2026-10-28', '2026-10-28T00:00:00.000Z');
+  finishScan(db, previous, 'ok', 10, 10, null);
+  const latest = startScan(db, '2026-10-29', '2026-10-29T00:00:00.000Z');
+  updateScan(db, latest, {
+    stage: 'snapshot',
+    checkpoint: { done: ['corpus', 'details', 'snapshot'], date: '2026-10-29' },
+  });
+  finishScan(db, latest, 'partial', 10, 10, 'npm: circuit open');
+
+  assert.equal(qualifiedLatestSnapshotDate(db), '2026-10-28');
+  assert.equal(topRows(db).date, '2026-10-28');
+});
+
+test('snapshot dates without any scan row are still readable as the latest day', () => {
+  const { db } = tempDb();
+  seedRepo(db, 'alice/alpha');
+  writeSnapshot(db, snap('alice/alpha', '2026-10-28', { npmWeekly: 100 }));
+  writeSnapshot(db, snap('alice/alpha', '2026-10-29', { npmWeekly: 200 }));
+  assert.equal(qualifiedLatestSnapshotDate(db), '2026-10-29');
+  assert.equal(topRows(db).date, '2026-10-29');
 });

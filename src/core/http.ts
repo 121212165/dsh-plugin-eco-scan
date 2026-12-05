@@ -1,7 +1,7 @@
 /** HTTP with the reliability envelope every collector shares: timeout, bounded
  * retries with exponential backoff (honouring Retry-After), ETag revalidation,
- * and a per-host circuit breaker so a dead source degrades instead of hanging
- * the whole scan. `fetch` and the clock are injectable for tests. */
+ * and a per-host+route circuit breaker so a dead source degrades instead of
+ * hanging the whole scan. `fetch` and the clock are injectable for tests. */
 
 export interface HttpResult {
   status: number;
@@ -70,10 +70,36 @@ function safeHost(url: string): string {
   }
 }
 
+/** Breaker namespace: host plus route, so a GraphQL outage cannot skip REST
+ * search/releases and an npm 429 cannot poison unrelated endpoints. */
+export function breakerKey(url: string): string {
+  let host: string;
+  let path: string;
+  try {
+    const parsed = new URL(url);
+    host = parsed.host;
+    path = parsed.pathname;
+  } catch {
+    return `${url}:other`;
+  }
+  return `${host}:${routeOf(host, path)}`;
+}
+
+function routeOf(host: string, path: string): 'graphql' | 'search' | 'releases' | 'repos' | 'downloads' | 'other' {
+  const isGitHub = host === 'api.github.com' || host === 'github.com';
+  if (host === 'api.github.com' && path.startsWith('/graphql')) return 'graphql';
+  if (isGitHub && path.includes('/search/')) return 'search';
+  if (isGitHub && path.includes('/releases')) return 'releases';
+  if (isGitHub && path.includes('/repos/')) return 'repos';
+  if (host === 'api.npmjs.org' && path.includes('/downloads/')) return 'downloads';
+  if (host === 'registry.npmjs.org' && path.includes('/-/v1/search')) return 'search';
+  return 'other';
+}
+
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 
-/** The breaker is tracked per host: a dead GitHub must not make npm look
- * dead, which is exactly what a shared counter did. */
+/** The breaker is tracked per host+route: a dead GraphQL endpoint must not make
+ * REST search/releases look dead, and an npm 429 must stay local. */
 interface BreakerState {
   failures: number;
   openedAt: number;
@@ -94,6 +120,8 @@ export class HttpClient {
   private readonly onEvent: (event: HttpEvent) => void;
 
   private readonly breakers = new Map<string, BreakerState>();
+  private requestCount = 0;
+  private rateLimitRemaining: number | null = null;
 
   constructor(options: HttpClientOptions = {}) {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -110,14 +138,33 @@ export class HttpClient {
   }
 
   circuitState(urlOrHost: string): 'closed' | 'open' | 'half-open' {
-    return this.stateOf(this.breaker(safeHost(urlOrHost)));
+    // A full URL resolves to its route; a bare host aggregates every route.
+    if (urlOrHost.includes('://')) return this.stateOf(this.breaker(breakerKey(urlOrHost)));
+    const prefix = `${urlOrHost}:`;
+    let halfOpen = false;
+    for (const [key, breaker] of this.breakers) {
+      if (!key.startsWith(prefix)) continue;
+      const state = this.stateOf(breaker);
+      if (state === 'open') return 'open';
+      if (state === 'half-open') halfOpen = true;
+    }
+    return halfOpen ? 'half-open' : 'closed';
   }
 
-  private breaker(host: string): BreakerState {
-    let state = this.breakers.get(host);
+  requestStats(): { requests: number; rateLimitRemaining: number | null } {
+    return { requests: this.requestCount, rateLimitRemaining: this.rateLimitRemaining };
+  }
+
+  resetRequestStats(): void {
+    this.requestCount = 0;
+    this.rateLimitRemaining = null;
+  }
+
+  private breaker(key: string): BreakerState {
+    let state = this.breakers.get(key);
     if (!state) {
       state = { failures: 0, openedAt: 0, probing: false };
-      this.breakers.set(host, state);
+      this.breakers.set(key, state);
     }
     return state;
   }
@@ -128,7 +175,7 @@ export class HttpClient {
   }
 
   async request(url: string, options: RequestOptions = {}): Promise<HttpResult> {
-    const breaker = this.breaker(safeHost(url));
+    const breaker = this.breaker(breakerKey(url));
     const state = this.stateOf(breaker);
     if (state === 'open') throw new CircuitOpenError(url);
     if (state === 'half-open') {
@@ -186,11 +233,19 @@ export class HttpClient {
       signal: AbortSignal.timeout(options.timeoutMs ?? this.timeoutMs),
     };
     if (options.body !== undefined) init.body = options.body;
+    this.requestCount += 1;
     const response = await this.fetchImpl(url, init);
     const headerRecord: Record<string, string> = {};
     response.headers.forEach((value, key) => {
       headerRecord[key.toLowerCase()] = value;
     });
+    // 304 and error responses can carry rate-limit headers too; record before
+    // returning or throwing, and keep the last value when the header is absent.
+    const remaining = headerRecord['x-ratelimit-remaining'];
+    if (remaining !== undefined) {
+      const parsed = Number(remaining);
+      if (Number.isFinite(parsed)) this.rateLimitRemaining = parsed;
+    }
     const etag = headerRecord.etag ?? null;
     if (response.status === 304) {
       return { status: 304, headers: headerRecord, body: '', etag, notModified: true };
